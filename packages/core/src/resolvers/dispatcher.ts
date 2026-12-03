@@ -125,6 +125,13 @@ export interface FormatResolveResult {
   // the file as machine-generated. It does not pass through tryFormatAwareResolve().
   resolverUsed: "json" | "markdown" | "yaml" | "imports" | "vue" | "css" | "lockfile-npm" | "lockfile-yarn" | "lockfile-pnpm" | "cargo" | "dotenv" | "dockerfile" | "structural" | "none";
   /**
+   * `true` quand `lines` est null parce que le résolveur a établi un vrai
+   * conflit sémantique (pas seulement « je ne sais pas faire »). L'orchestrateur
+   * classe alors le hunk `complex` au lieu de passer au moteur textuel, qui
+   * pourrait sinon appliquer une union textuellement plausible mais invalide.
+   */
+  conflict?: boolean;
+  /**
    * v2.3 — Portée de la résolution.
    *
    * - `"hunk"` (défaut implicite) : `lines` remplace uniquement le hunk courant.
@@ -201,11 +208,18 @@ export function tryFormatAwareResolve(
       hunk.oursLines,
       hunk.theirsLines,
     );
+    // Certaines raisons du résolveur portent déjà le préfixe.
+    const reason = result.reason.startsWith("[dockerfile]") ? result.reason : `[dockerfile] ${result.reason}`;
 
     if (result.lines !== null) {
-      return { lines: result.lines, reason: `[dockerfile] ${result.reason}`, resolverUsed: "dockerfile" };
+      return { lines: result.lines, reason, resolverUsed: "dockerfile" };
     }
-    return { lines: null, reason: `[dockerfile] ${result.reason}`, resolverUsed: "dockerfile" };
+    return {
+      lines: null,
+      reason,
+      resolverUsed: "dockerfile",
+      ...(result.conflict ? { conflict: true } : {}),
+    };
   }
 
   // ── Lockfiles (avant JSON car package-lock.json est un .json) ──
@@ -437,6 +451,7 @@ export function tryFormatAwareResolve(
         lines: null,
         reason: `[imports] ${result.reason}`,
         resolverUsed: "imports",
+        ...(result.conflict ? { conflict: true } : {}),
       };
     }
     // Bloc non-import → pas de résolveur spécialisé pour TS/JS (fallback textuel)
