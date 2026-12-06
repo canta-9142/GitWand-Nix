@@ -42,36 +42,23 @@ jobs:
           fi
 
           git switch -C "$SYNC_BRANCH" origin/main
-          if ! git merge --no-edit upstream/main; then
-            mapfile -t conflicted_paths < <(
-              git diff --name-only --diff-filter=U
-            )
-            unexpected_conflict=false
+          git merge --no-ff --no-commit upstream/main ||
+            git rev-parse --verify -q MERGE_HEAD >/dev/null
 
-            for path in "${conflicted_paths[@]}"; do
-              case "$path" in
-                .github/workflows/benchmark-gate.yml|.github/workflows/ci.yml|.github/workflows/deploy-website.yml|.github/workflows/perf.yml|.github/workflows/publish.yml|.github/workflows/release.yml)
-                  # These upstream workflows are intentionally absent from the
-                  # Nix fork. Keep the deletion when upstream modifies them.
-                  git rm -- "$path"
-                  ;;
-                *)
-                  echo "::error file=$path::Unexpected conflict while merging upstream/main."
-                  unexpected_conflict=true
-                  ;;
-              esac
-            done
+          # Workflows are maintained by the Nix fork. The sync token
+          # cannot push upstream additions or updates to workflow files.
+          git rm -r --force --ignore-unmatch -- .github/workflows
+          git restore --source=HEAD --staged --worktree -- .github/workflows
 
-            if [[ "$unexpected_conflict" == true ]] || \
-              git diff --name-only --diff-filter=U | grep -q .; then
-              git merge --abort
-              echo "::error::upstream/main conflicts with this fork and must be merged manually."
-              exit 1
-            fi
-
-            git commit --no-edit
+          conflicted_paths=$(git diff --name-only --diff-filter=U)
+          if [[ -n "$conflicted_paths" ]]; then
+            printf '%s\n' "$conflicted_paths"
+            git merge --abort
+            echo "::error::upstream/main conflicts with this fork and must be merged manually."
+            exit 1
           fi
 
+          git commit --no-edit
           git push --force origin "HEAD:refs/heads/$SYNC_BRANCH"
 
       - name: Open pull request
