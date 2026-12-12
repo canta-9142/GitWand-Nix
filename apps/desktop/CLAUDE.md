@@ -8,9 +8,15 @@ Application desktop GitWand. Combine un frontend Vue 3 (Vite 6) et un backend Ru
 
 **Mode web (sans Rust) :**
 ```bash
-pnpm dev:web    # Lance dev-server.mjs + Vite sur localhost:1420, mock backend
-pnpm dev:server # Lance uniquement le backend de dev (dev-server.mjs)
+pnpm dev:web    # Build packages/core, puis dev-server.mjs + Vite sur localhost:1420, mock backend
+pnpm dev:server # Build packages/core, puis uniquement le backend de dev (dev-server.mjs)
 ```
+
+`dev-server.mjs` importe `@gitwand/core` depuis `packages/core/dist` (parseur de diff
+partagé, scanner de secrets) : les deux scripts lancent d'abord `pnpm run build:core`
+(~4 s). Lancé autrement (`node dev-server.mjs`, harness de parité), un `dist` absent ou
+périmé fait répondre les routes de diff en 500 avec « run `pnpm --filter @gitwand/core
+build` » ; après un rebuild, redémarrer le dev-server (Node garde le module en cache).
 
 **Mode desktop complet (Rust requis) :**
 ```bash
@@ -28,6 +34,14 @@ pnpm tauri build    # Build app complète, embed frontend dans le binaire Rust
 pnpm test           # Vitest (node by default; jsdom opt-in per-file), src/**/*.test.ts
 pnpm test:parity    # Test parité Rust↔JS via parity-probe (vitest.config.parity.ts)
 ```
+
+**Carte de l'application :**
+```bash
+pnpm app-map            # Régénère docs/v4/app-map.md et app-map.json depuis map/domains.mjs (sans build) ; échoue si un fichier ou une commande n'a pas de domaine
+pnpm app-map --weights  # Poids du bundle par domaine → docs/v4/app-map.weights.json ; exige un build fait avec GITWAND_BUNDLE_STATS=1 pnpm build
+```
+
+Une PR de fonctionnalité déclare seulement le nouveau fichier ou la nouvelle commande dans `map/domains.mjs` (et, pour un `.vue`, son entrée `FATES`) : `appMap.test.ts` échoue sinon. Elle ne régénère pas `docs/v4/` : le mainteneur le fait à la release, ou dans un commit dédié (déclaration commitée d'abord, puis `pnpm app-map`, puis commit de `docs/v4/`), pour que l'en-tête porte un identifiant de commit propre (sans `-dirty`).
 
 ## Règle CRITIQUE — Binaires Tauri
 
@@ -76,7 +90,7 @@ pnpm test:parity
 
 ## Architecture IPC
 
-Toutes les commandes Rust sont déclarées via `#[tauri::command]` dans `src-tauri/src/commands/` (252 commandes réparties sur 16 des 18 fichiers ; `src-tauri/src/lib.rs`, 1 133 lignes, ne fait que le bootstrap et le `generate_handler!` final — détail dans `src-tauri/CLAUDE.md`). Leurs wrappers TypeScript typés sont dans `src/utils/backend.ts`.
+Toutes les commandes Rust sont déclarées via `#[tauri::command]` dans `src-tauri/src/commands/` (349 commandes réparties sur 30 modules, compte à jour dans `docs/v4/app-map.md` ; `src-tauri/src/lib.rs`, 1 977 lignes mesurées le 2026-12-01, ne fait que le bootstrap et le `generate_handler!` final — détail dans `src-tauri/CLAUDE.md`). Leurs wrappers TypeScript typés sont dans `src/utils/backend.ts`.
 
 Quand on ajoute une commande Rust, le wrapper TS correspondant doit être ajouté dans la **même PR**.
 
