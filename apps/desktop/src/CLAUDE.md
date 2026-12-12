@@ -7,7 +7,7 @@
 ```
 src/
 ├── components/         # 30+ composants Vue (MergeEditor, DiffViewer, PrDetailView, etc.)
-├── composables/        # 31 composables (useGitWand, useMergePreview, useAIProvider, etc.)
+├── composables/        # 157 composables, compte à jour dans docs/v4/app-map.md (useGitWand, useMergePreview, useAIProvider, etc.)
 ├── utils/              # Utilitaires (backend.ts, diffMode, highlight, patchBuilder, dagLayout…)
 ├── locales/            # i18n (en.ts, fr.ts, es.ts, pt-br.ts, zh-cn.ts)
 ├── assets/             # Images, styles globaux
@@ -75,6 +75,11 @@ Quand on ajoute un nouveau champ de settings, il DOIT être ajouté dans les **d
 5 langues supportées : EN (défaut), FR, ES, PT-BR, ZH-CN.
 
 - Toute string user-visible doit avoir une clé dans **tous** les fichiers `src/locales/`
+- Exception : l'explication d'un hunk de conflit (`explanationRef` de `@gitwand/core`)
+  se traduit dans `src/locales/explain/<code>.ts` (fr, es, pt-BR, zh-CN ; l'anglais est
+  l'`explanation` de core), chargés à la demande par `utils/hunkExplanation.ts`. Ne pas
+  les importer statiquement depuis le chunk principal (voir AGENTS.md, section i18n).
+- Exception : les strings de l'aperçu workspace (GitWand 4) vont dans `src/locales/workspace/<code>.ts`, lues par `tw()` de `utils/workspaceStrings.ts` (chargement à la demande) ; jamais importé statiquement depuis le chunk principal (voir AGENTS.md, section i18n).
 - Ne jamais hardcoder du texte directement dans les templates
 - Utiliser le composable `useI18n.ts` :
 
@@ -121,3 +126,5 @@ if (!line.startsWith('\\')) { /* FAUX context line */ }
 ```
 
 Les chaînes vides (`''`) ne commencent pas par `\\`, donc `!startsWith('\\')` les classe à tort comme lignes de contexte. Toujours utiliser `startsWith(' ')`.
+
+Mieux : ne pas réécrire de parseur — utiliser `classifyHunkLine` / `hunkBodyFromHeader` de `@gitwand/core`, qui bornent le hunk par les comptes de son en-tête `@@` (un `--- x` dans un hunk est une ligne supprimée, pas un en-tête ; `''` n'y est du contexte que tant qu'il reste des lignes des deux côtés). Règle complète : AGENTS.md « Diff Parsing ».

@@ -69,7 +69,9 @@ export function withBaseAvailability(cs: ConfidenceScore, baseAvailability: numb
 /** Marqueurs de conflit Git standard */
 const MARKER_OURS = /^<{7}\s/;
 const MARKER_BASE = /^\|{7}\s/;
-const MARKER_SEPARATOR = /^={7}$/;
+// `\r?` : in a CRLF working tree (core.autocrlf=true) Git writes the
+// separator as `=======\r`; the other markers already accept it through `\s`.
+const MARKER_SEPARATOR = /^={7}\r?$/;
 const MARKER_THEIRS = /^>{7}\s/;
 
 /**
@@ -162,7 +164,7 @@ export function parseConflictMarkers(content: string): {
  * v1.4 : détecte automatiquement zdiff3 et ajuste `baseAvailability` en conséquence.
  */
 export function toConflictHunk(conflict: RawConflict): ConflictHunk {
-  const { type, confidence, explanation, trace } = classifyConflict(conflict);
+  const { type, confidence, explanation, explanationRef, trace } = classifyConflict(conflict);
 
   const isZdiff3 = detectZdiff3(conflict);
   const adjustedConfidence = isZdiff3
@@ -177,6 +179,7 @@ export function toConflictHunk(conflict: RawConflict): ConflictHunk {
     type,
     confidence: adjustedConfidence,
     explanation,
+    ...(explanationRef ? { explanationRef } : {}),
     trace,
     ...(isZdiff3 ? { zdiff3: true } : {}),
   };
