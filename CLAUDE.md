@@ -50,7 +50,7 @@ pnpm install
 cd apps/desktop && pnpm dev:web
 
 # Dev app complète (avec Rust/Tauri, recompile le backend)
-cd apps/desktop && pnpm dev
+cd apps/desktop && pnpm tauri dev
 
 # Build tous les workspaces
 pnpm build
@@ -74,6 +74,7 @@ pnpm test
 - `.github/workflows/release.yml` — release desktop (macOS universal, Ubuntu, Windows)
 - `.github/workflows/publish.yml` — publication npm (`@gitwand/core`, `@gitwand/cli`, `@gitwand/mcp`)
 - `.github/workflows/deploy-website.yml` — déploiement docs VitePress
+- `.github/workflows/cargo-deny.yml` — `cargo deny` sur les dépendances Rust du desktop (failles, licences, sources), aussi chaque jour ; config dans `apps/desktop/src-tauri/deny.toml`
 
 ## Documentation contextuelle
 

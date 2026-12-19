@@ -1,6 +1,7 @@
 /// <reference types="vitest" />
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
+import { bundleStats } from "./map/bundleStatsPlugin.mjs";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,7 +17,8 @@ const pkg = JSON.parse(
 );
 
 export default defineConfig({
-  plugins: [vue()],
+  // `bundleStats()` is `false` (a no-op) unless GITWAND_BUNDLE_STATS=1; see map/bundleStatsPlugin.mjs.
+  plugins: [vue(), bundleStats()],
   resolve: {
     alias: {
       // Mirrors the "@/*" -> "./src/*" mapping in tsconfig.json so runtime
@@ -28,6 +30,9 @@ export default defineConfig({
       // Production builds go through the same alias, so no separate
       // `pnpm --filter @gitwand/core build` step is required.
       "@gitwand/core": resolve(__dirname, "../../packages/core/src/index.ts"),
+      // Git Advent Calendar content, shared with the CLI and the website
+      // (an import-free module in packages/cli, bundled from source).
+      "@gitwand/advent": resolve(__dirname, "../../packages/cli/src/advent/index.ts"),
       // Force web-tree-sitter to resolve to the version installed in apps/desktop
       // (0.26.x). packages/core pins an older ~0.20.x version, but copy-grammars.mjs
       // copies the WASM runtime from the 0.26.x build. Bundling mismatched JS (0.20.x)
@@ -71,6 +76,7 @@ export default defineConfig({
   },
   worker: {
     format: "es",
+    plugins: () => [bundleStats()],
     // Vite bundles `new Worker(new URL(...))` targets (coreEngine.worker.ts)
     // with a separate Rollup pass that doesn't inherit `build.rollupOptions`.
     // Same rationale as above: @gitwand/core's node adapter is analysed but
@@ -92,7 +98,7 @@ export default defineConfig({
     // so that files relying on localStorage/sessionStorage keep working
     // under the "node" environment without needing jsdom.
     setupFiles: ["src/test-setup.ts"],
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "map/**/*.test.ts"],
     globals: false,
     // Reset mock call counts/instances between each test so that
     // toHaveBeenCalledTimes() assertions are scoped to a single test.
