@@ -18,7 +18,7 @@ use std::time::Instant;
 /// "no opinion" and snapshots; only an explicit `Some(false)` opts out. App
 /// settings live in exactly one place (the frontend), as everywhere else in
 /// this codebase, so Rust never reads them itself.
-fn snapshot_before(
+pub(crate) fn snapshot_before(
     cwd: &str,
     enabled: Option<bool>,
     kind: &str,
@@ -40,8 +40,11 @@ fn snapshot_before(
 
 #[tauri::command]
 pub(crate) async fn git_stage(cwd: String, paths: Vec<String>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
     let _repo = repo_lock::write(&cwd);
-    let mut cmd = git_cmd();
+    let mut cmd = git_literal_cmd();
     cmd.arg("add").arg("--").current_dir(&cwd);
     for p in &paths {
         cmd.arg(p);
@@ -58,8 +61,12 @@ pub(crate) async fn git_stage(cwd: String, paths: Vec<String>) -> Result<(), Str
 
 #[tauri::command]
 pub(crate) async fn git_unstage(cwd: String, paths: Vec<String>) -> Result<(), String> {
+    // Without a name, `git reset` unstages everything.
+    if paths.is_empty() {
+        return Ok(());
+    }
     let _repo = repo_lock::write(&cwd);
-    let mut cmd = git_cmd();
+    let mut cmd = git_literal_cmd();
     cmd.arg("reset").arg("HEAD").arg("--").current_dir(&cwd);
     for p in &paths {
         cmd.arg(p);
@@ -74,13 +81,39 @@ pub(crate) async fn git_unstage(cwd: String, paths: Vec<String>) -> Result<(), S
     Ok(())
 }
 
+/// Refuse a patch that would write U+FFFD to the index. The diff the UI works
+/// on is text: a byte that is not UTF-8 (a Latin-1 accent) is shown as U+FFFD,
+/// and git would store that character instead of the byte. `written` is the
+/// sign of the lines that get written: `+`, or `-` for a patch applied in
+/// reverse. (A lossy line on the other side only makes git refuse the patch.)
+fn refuse_lossy_patch(patch: &str, written: char) -> Result<(), String> {
+    if patch
+        .lines()
+        .any(|l| l.starts_with(written) && l.contains('\u{FFFD}'))
+    {
+        return Err(
+            "The selection has characters that are not valid UTF-8, and staging part of the file \
+             would alter them. Stage or unstage the whole file instead."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn git_stage_patch(cwd: String, patch: String) -> Result<(), String> {
+    refuse_lossy_patch(&patch, '+')?;
     let _repo = repo_lock::write(&cwd);
     let mut cmd = git_cmd();
-    cmd.args(["apply", "--cached", "--unidiff-zero", "-"])
-        .current_dir(&cwd)
-        .stdin(std::process::Stdio::piped());
+    cmd.args([
+        "apply",
+        "--cached",
+        "--unidiff-zero",
+        "--whitespace=nowarn",
+        "-",
+    ])
+    .current_dir(&cwd)
+    .stdin(std::process::Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to run git apply: {}", e))?;
@@ -102,11 +135,19 @@ pub(crate) async fn git_stage_patch(cwd: String, patch: String) -> Result<(), St
 
 #[tauri::command]
 pub(crate) async fn git_unstage_patch(cwd: String, patch: String) -> Result<(), String> {
+    refuse_lossy_patch(&patch, '-')?;
     let _repo = repo_lock::write(&cwd);
     let mut cmd = git_cmd();
-    cmd.args(["apply", "--cached", "--reverse", "--unidiff-zero", "-"])
-        .current_dir(&cwd)
-        .stdin(std::process::Stdio::piped());
+    cmd.args([
+        "apply",
+        "--cached",
+        "--reverse",
+        "--unidiff-zero",
+        "--whitespace=nowarn",
+        "-",
+    ])
+    .current_dir(&cwd)
+    .stdin(std::process::Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to run git apply: {}", e))?;
@@ -134,17 +175,24 @@ pub(crate) async fn git_commit(
     message: String,
     identity_name: Option<String>,
     identity_email: Option<String>,
+    identity_signing_key: Option<String>,
 ) -> Result<String, String> {
     let _repo = repo_lock::write(&cwd);
     let _t0 = Instant::now();
     let mut cmd = git_cmd();
-    // Inject identity overrides before the `commit` sub-command so git sees them.
-    if let (Some(ref name), Some(ref email)) = (&identity_name, &identity_email) {
-        if !name.is_empty() && !email.is_empty() {
-            cmd.arg("-c")
-                .arg(format!("user.name={}", name))
-                .arg("-c")
-                .arg(format!("user.email={}", email));
+    // Inject identity overrides before the `commit` sub-command so git sees
+    // them. The profile's signing key goes with them: the overridden email
+    // signed with the global key shows as Unverified on the forges.
+    let name = identity_name.as_deref().map(str::trim).unwrap_or("");
+    let email = identity_email.as_deref().map(str::trim).unwrap_or("");
+    if !name.is_empty() && !email.is_empty() {
+        cmd.arg("-c")
+            .arg(format!("user.name={}", name))
+            .arg("-c")
+            .arg(format!("user.email={}", email));
+        let key = identity_signing_key.as_deref().map(str::trim).unwrap_or("");
+        if !key.is_empty() {
+            cmd.arg("-c").arg(format!("user.signingkey={}", key));
         }
     }
     let output = cmd
@@ -217,6 +265,8 @@ pub(crate) async fn git_split_commit(
     first_message: String,
     second_message: String,
 ) -> Result<GitSplitCommitResult, String> {
+    refuse_lossy_patch(&first_patch, '+')?;
+
     // Step 1: save original HEAD SHA for rollback
     let original_sha = {
         let output = git_cmd()
@@ -305,9 +355,15 @@ pub(crate) async fn git_split_commit(
     // Step 3: stage the first patch (selected hunks)
     {
         let mut cmd = git_cmd();
-        cmd.args(["apply", "--cached", "--unidiff-zero", "-"])
-            .current_dir(&cwd)
-            .stdin(std::process::Stdio::piped());
+        cmd.args([
+            "apply",
+            "--cached",
+            "--unidiff-zero",
+            "--whitespace=nowarn",
+            "-",
+        ])
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::piped());
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -414,22 +470,261 @@ pub(crate) async fn git_split_commit(
 
 // ─── Git push / pull / merge ─────────────────────────────────
 
+/// Build `--force-with-lease=refs/heads/<branch>:<sha>`: the push is refused
+/// unless the remote branch still sits exactly on `sha`. Both parts are
+/// validated — the sha must be a full hex object name, the branch free of
+/// characters git forbids in ref names (and of a leading `-`).
+fn force_with_lease_arg(branch: &str, sha: &str) -> Result<String, String> {
+    let sha_ok = matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if !sha_ok {
+        return Err("invalid lease sha".to_string());
+    }
+    let branch_ok = !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.ends_with('.')
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.contains("@{")
+        && !branch
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c));
+    if !branch_ok {
+        return Err("invalid lease branch".to_string());
+    }
+    Ok(format!("--force-with-lease=refs/heads/{}:{}", branch, sha))
+}
+
+/// The checked-out branch's name (without `refs/heads/`); `None` on a
+/// detached HEAD. Not `--short`, which prints `heads/<b>` when a tag shares
+/// the name.
+fn head_branch(cwd: &str) -> Option<String> {
+    let out = git_cmd()
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .strip_prefix("refs/heads/")
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+}
+
+/// Refusal when a force push's destination cannot be read.
+const UNMAPPED_PUSH_DEST: &str = "force push refused: the remote branch this push updates \
+     cannot be read (a custom fetch refspec), so it cannot be leased; force push from a terminal";
+
+/// `--force-if-includes` landed in git 2.30.
+fn supports_force_if_includes(v: Option<(u32, u32)>) -> bool {
+    matches!(v, Some(v) if v >= (2, 30))
+}
+
+/// Where a plain `git push` from a branch goes.
+#[derive(Debug, PartialEq, Eq)]
+enum PushDest {
+    /// git names no destination (no push remote, nothing to push to yet).
+    None,
+    /// The remote branch it updates, e.g. `topic` for a local `feature`
+    /// tracking `origin/topic` under `push.default=upstream`.
+    Branch(String),
+    /// git names one, but its tracking ref does not spell the remote branch
+    /// (a non-default fetch refspec): the remote branch cannot be read.
+    Unmapped,
+}
+
+/// Read from `%(push)`, the remote-tracking ref of the push destination
+/// (`refs/remotes/origin/topic`), mapped back through the remote's fetch
+/// refspecs (`remote_branch_of`); `%(push:remoteref)` stays empty without an
+/// explicit push refspec.
+fn push_destination(cwd: &str, branch: &str) -> PushDest {
+    let refname = format!("refs/heads/{branch}");
+    // A for-each-ref pattern also matches `refs/heads/<branch>/…`: keep the
+    // exact ref's line only. Ref and remote names hold no space.
+    let Ok(out) = git_cmd()
+        .args([
+            "for-each-ref",
+            "--format=%(refname) %(push:remotename) %(push)",
+            &refname,
+        ])
+        .current_dir(cwd)
+        .output()
+    else {
+        return PushDest::None;
+    };
+    if !out.status.success() {
+        return PushDest::None;
+    }
+    let prefix = format!("{refname} ");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Some(rest) = stdout.lines().find_map(|l| l.strip_prefix(&prefix)) else {
+        return PushDest::None;
+    };
+    let Some((remote, tracking)) = rest.split_once(' ') else {
+        return PushDest::None;
+    };
+    if tracking.is_empty() {
+        return PushDest::None;
+    }
+    if remote.is_empty() || remote.starts_with('-') {
+        return PushDest::Unmapped;
+    }
+    let key = format!("remote.{remote}.fetch");
+    let refspecs = git_cmd()
+        .args(["config", "--get-all", &key])
+        .current_dir(cwd)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    match remote_branch_of(&refspecs, tracking) {
+        Some(name) => PushDest::Branch(name),
+        None => PushDest::Unmapped,
+    }
+}
+
+/// The remote branch whose remote-tracking ref is `tracking`, read back
+/// through the remote's fetch refspecs (`remote.<r>.fetch`, one per line):
+/// the default `+refs/heads/*:refs/remotes/origin/*`, a single-branch clone's
+/// `+refs/heads/main:refs/remotes/origin/main`, or a custom
+/// `refs/heads/*:refs/remotes/origin/heads/*`. git has no command for this
+/// reverse mapping. `None` when no refspec maps a branch onto `tracking`.
+fn remote_branch_of(refspecs: &str, tracking: &str) -> Option<String> {
+    // A negative refspec (`^refs/heads/wip`, `^refs/heads/tmp-*`) excludes
+    // the branch: git never fetches it, so a tracking ref by that name is
+    // stale, never the remote's tip.
+    let excluded = |full: &str| {
+        refspecs.lines().any(|l| {
+            let Some(neg) = l.trim().strip_prefix('^') else {
+                return false;
+            };
+            match neg.split_once('*') {
+                Some((pre, suf)) => {
+                    full.len() >= pre.len() + suf.len()
+                        && full.starts_with(pre)
+                        && full.ends_with(suf)
+                }
+                None => neg == full,
+            }
+        })
+    };
+    let name = refspecs.lines().find_map(|line| {
+        let spec = line.trim().trim_start_matches('+');
+        if spec.starts_with('^') {
+            return None; // a negative refspec maps nothing
+        }
+        let (src, dst) = spec.split_once(':')?;
+        let full = match (src.split_once('*'), dst.split_once('*')) {
+            (Some((src_pre, src_suf)), Some((dst_pre, dst_suf))) => {
+                let mid = tracking.strip_prefix(dst_pre)?.strip_suffix(dst_suf)?;
+                format!("{src_pre}{mid}{src_suf}")
+            }
+            (None, None) if dst == tracking => src.to_string(),
+            _ => return None,
+        };
+        (!excluded(&full)).then_some(full)
+    })?;
+    name.strip_prefix("refs/heads/")
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+}
+
 #[tauri::command]
 pub(crate) async fn git_push(
     cwd: String,
     set_upstream: Option<bool>,
     force: Option<bool>,
+    lease_branch: Option<String>,
+    lease_sha: Option<String>,
 ) -> Result<GitPushPullResult, String> {
-    // Shared guard: push is network-bound and touches only refs, not the
-    // index/worktree, so it need not exclude reads — but it must not overlap a
-    // writer (checkout/pull/rebase) mutating the refs it is about to publish.
-    let _repo = repo_lock::read(&cwd);
+    // Explicit lease (branch + the remote tip the user was shown). Validated
+    // before anything runs: a malformed value must never degrade into a bare
+    // `--force-with-lease`, which trusts whatever the last fetch brought in.
+    match (lease_branch.as_deref(), lease_sha.as_deref()) {
+        (None, None) => {}
+        (Some(branch), Some(sha)) => {
+            force_with_lease_arg(branch, sha)?;
+        }
+        _ => return Err("lease_branch and lease_sha must be given together".to_string()),
+    }
+    // Push guard: network-bound, touches only refs (not the index/worktree),
+    // so it stays concurrent with reads — but it must not overlap a writer
+    // (checkout/pull/rebase) mutating the refs it publishes, nor another push
+    // to the same repo (concurrent first-publish create → "reference already
+    // exists"). See `repo_lock::push`.
+    let _repo = repo_lock::push(&cwd);
+    // The lease names the branch the push actually updates on the remote,
+    // which `push.default=upstream` can name differently from the local one.
+    let lease_arg = match (lease_branch.as_deref(), lease_sha.as_deref()) {
+        // A lease only means something on a force push (as in the dev-server).
+        _ if !force.unwrap_or(false) => None,
+        // A publish pushes `HEAD` to origin under the local name.
+        (Some(branch), Some(sha)) if set_upstream.unwrap_or(false) => {
+            Some(force_with_lease_arg(branch, sha)?)
+        }
+        (Some(branch), Some(sha)) => Some(force_with_lease_arg(
+            &match push_destination(&cwd, branch) {
+                PushDest::Branch(dest) => dest,
+                PushDest::None => branch.to_string(),
+                // Leasing the local name would lease nothing: git pushes the
+                // other ref without force and refuses it as non-fast-forward.
+                PushDest::Unmapped => return Err(UNMAPPED_PUSH_DEST.to_string()),
+            },
+            sha,
+        )?),
+        _ => None,
+    };
     let mut args: Vec<&str> = vec!["push"];
     if set_upstream.unwrap_or(false) {
         args.extend(["--set-upstream", "origin", "HEAD"]);
     }
     if force.unwrap_or(false) {
-        args.push("--force-with-lease");
+        match lease_arg.as_deref() {
+            Some(lease) => args.push(lease),
+            None => {
+                // A bare lease only compares with the remote-tracking ref,
+                // which the background fetch keeps current: alone it would
+                // overwrite a commit someone pushed since the user's last
+                // pull. `--force-if-includes` also requires that tip to have
+                // been part of the local branch at some point (its reflog).
+                //
+                // The app passes an explicit lease whenever it can read the
+                // push destination; this path is the fallback. git checks the
+                // reflog of the local branch *named like the destination*, so
+                // a branch pushed under another name (`push.default=upstream`)
+                // would always be refused: no `--force-if-includes` there.
+                args.push("--force-with-lease");
+                let renamed = match head_branch(&cwd).map(|b| (push_destination(&cwd, &b), b)) {
+                    Some((PushDest::Branch(d), b)) => d != b,
+                    // A destination git names but whose branch cannot be
+                    // read: neither the reflog check nor a lease can be
+                    // trusted, so no force push at all.
+                    Some((PushDest::Unmapped, _)) => return Err(UNMAPPED_PUSH_DEST.to_string()),
+                    _ => false,
+                };
+                let if_includes = supports_force_if_includes(crate::stack::guard::git_version());
+                if renamed {
+                    // `push.useForceIfIncludes=true` would turn it back on.
+                    if if_includes {
+                        args.push("--no-force-if-includes");
+                    }
+                    eprintln!(
+                        "[git_push] pushed under another name: no --force-if-includes, \
+                         the force push only checks the last fetched remote tip"
+                    );
+                } else if if_includes {
+                    args.push("--force-if-includes");
+                } else {
+                    eprintln!(
+                        "[git_push] git < 2.30: no --force-if-includes, the force push \
+                         only checks the last fetched remote tip"
+                    );
+                }
+            }
+        }
     }
     let _t0 = Instant::now();
     let output = git_cmd()
@@ -460,6 +755,86 @@ pub(crate) async fn git_push(
             stderr.trim().to_string()
         },
         conflicts: None,
+        refs_changed: None,
+    })
+}
+
+/// Force-push one local branch to its configured upstream, guarded by the
+/// remote tip the user was shown (`lease_sha`). The branch need not be checked
+/// out: the refspec names it explicitly. Used after a restack, which rewrites
+/// branches that sit below the one checked out.
+#[tauri::command]
+pub(crate) async fn git_push_branch(
+    cwd: String,
+    branch: String,
+    lease_sha: String,
+) -> Result<GitPushPullResult, String> {
+    crate::stack::meta::validate_branch_name(&branch)?;
+    let lease_for = |remote_branch: &str| force_with_lease_arg(remote_branch, &lease_sha);
+    // Same guard as `git_push`: refs only, so concurrent with reads, but
+    // serialized against writers and other pushes.
+    let _repo = repo_lock::push(&cwd);
+    let config = |var: &str| -> Result<Option<String>, String> {
+        let key = format!("branch.{branch}.{var}");
+        let out = git_cmd()
+            .args(["config", "--get", &key])
+            .current_dir(&cwd)
+            .output()
+            .map_err(|e| format!("Failed to read {key}: {e}"))?;
+        match out.status.code() {
+            Some(0) => Ok(
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+                    .filter(|v| !v.is_empty()),
+            ),
+            // Exit 1: the key is not set. Anything else is a failure we
+            // cannot evaluate, which must not read as "no upstream".
+            Some(1) => Ok(None),
+            _ => Err(format!(
+                "git config {key}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
+    };
+    let (Some(remote), Some(merge)) = (config("remote")?, config("merge")?) else {
+        return Err(format!("{branch} has no upstream"));
+    };
+    if remote.starts_with('-') {
+        return Err(format!("invalid remote: {remote}"));
+    }
+    let Some(remote_branch) = merge.strip_prefix("refs/heads/").map(str::to_string) else {
+        return Err(format!("{branch} has no upstream branch under refs/heads/"));
+    };
+    // C-1: a layer tracking a local branch or another-named remote branch
+    // would be force-pushed onto that branch.
+    if let Some(block) = crate::stack::restack::push_block(&branch, &remote, &merge) {
+        return Err(block);
+    }
+    let lease = lease_for(&remote_branch)?;
+    let refspec = format!("refs/heads/{branch}:refs/heads/{remote_branch}");
+    let args = ["push", lease.as_str(), remote.as_str(), refspec.as_str()];
+    let _t0 = Instant::now();
+    let output = git_cmd()
+        .args(args)
+        .current_dir(&cwd)
+        .output()
+        .map_err(|e| format!("Failed to run git push: {}", e))?;
+    record_cmd(
+        "git push (branch)",
+        &cwd,
+        _t0.elapsed().as_millis() as u64,
+        output.status.code().unwrap_or(-1),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(GitPushPullResult {
+        success: output.status.success(),
+        message: if output.status.success() && !stdout.is_empty() {
+            stdout
+        } else {
+            stderr
+        },
+        conflicts: None,
+        refs_changed: None,
     })
 }
 
@@ -478,12 +853,20 @@ pub(crate) async fn git_push(
 pub(crate) async fn git_fetch(
     cwd: String,
     on_progress: tauri::ipc::Channel<CloneProgress>,
+    remote: Option<String>,
 ) -> Result<GitPushPullResult, String> {
+    // `remote`: fetch that one (a force push's push remote) instead of the
+    // default. A name starting with `-` would read as an option.
+    if let Some(remote) = &remote {
+        check_remote(remote)?;
+    }
     let _repo = repo_lock::write(&cwd);
     let _t0 = Instant::now();
 
+    let refs_before = crate::git::libgit2::ref_fingerprint(&cwd);
     let mut child = git_cmd()
         .args(["fetch", "--prune", "--progress"])
+        .args(remote.as_deref())
         .current_dir(&cwd)
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -516,6 +899,13 @@ pub(crate) async fn git_fetch(
         });
     }
 
+    // Whether the fetch moved any ref, so the caller only forces a full log
+    // reload when it did (#287).
+    let refs_changed = match (refs_before, crate::git::libgit2::ref_fingerprint(&cwd)) {
+        (Some(before), Some(after)) => Some(before != after),
+        _ => None,
+    };
+
     Ok(GitPushPullResult {
         success: status.success(),
         message: if status.success() {
@@ -524,6 +914,7 @@ pub(crate) async fn git_fetch(
             stderr.trim().to_string()
         },
         conflicts: None,
+        refs_changed,
     })
 }
 
@@ -533,6 +924,7 @@ pub(crate) async fn git_merge(
     branch: String,
     no_ff: Option<bool>,
 ) -> Result<GitPushPullResult, String> {
+    check_revision(&branch)?;
     let _repo = repo_lock::write(&cwd);
     let _t0 = Instant::now();
     let mut args: Vec<&str> = vec!["merge", &branch];
@@ -569,6 +961,7 @@ pub(crate) async fn git_merge(
             stderr.trim().to_string()
         },
         conflicts: if is_conflict { Some(true) } else { None },
+        refs_changed: None,
     })
 }
 
@@ -619,7 +1012,175 @@ pub(crate) async fn git_pull(
             stderr.trim().to_string()
         },
         conflicts: None,
+        refs_changed: None,
     })
+}
+
+// ─── Auto fast-forward (opt-in, background) ────────────────────
+
+/// Outcome of `git_fast_forward_to_upstream`. `reason` uses the same keys as
+/// the TypeScript `AutoFfBlockReason` (`detached`, `noUpstream`, `operation`,
+/// `conflicts`, `localCommits`, `trackedEdits`, `gitRefused`) plus `upToDate`
+/// for "nothing to do". A refusal is a normal result, never an `Err`: the
+/// caller is a background action and must not raise a modal.
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FastForwardResult {
+    pub fast_forwarded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    /// Commits the branch advanced by (or was behind by when refused).
+    pub behind: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+fn ff_refused(reason: &str, behind: u32) -> FastForwardResult {
+    FastForwardResult {
+        fast_forwarded: false,
+        reason: Some(reason.to_string()),
+        stderr: None,
+        behind,
+        branch: None,
+    }
+}
+
+/// Porcelain v1 XY codes of an unmerged path.
+const FF_UNMERGED: &[&str] = &["DD", "AU", "UD", "UA", "DU", "AA", "UU"];
+
+/// Re-check, then fast-forward. Caller holds the repo write lock.
+///
+/// Conditions are evaluated in a fixed order and the first failing one is the
+/// reported reason (same order as `evaluateAutoFastForward` in the frontend,
+/// minus `busy`, which only the frontend can know). The sole write is
+/// `merge --ff-only`: it cannot create a merge commit, rebase or stash.
+pub(crate) fn fast_forward_to_upstream_locked(cwd: &str) -> Result<FastForwardResult, String> {
+    let run = |args: &[&str]| -> Result<std::process::Output, String> {
+        git_cmd()
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|e| format!("Failed to run git {}: {}", args.join(" "), e))
+    };
+
+    // An operation in progress: merge, rebase, cherry-pick, revert, bisect.
+    // Checked first: a rebase detaches HEAD, and "a rebase is running" is the
+    // cause worth naming, not the "detached" it produces.
+    let git_dir = resolve_git_dir(cwd)?;
+    if [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+    ]
+    .iter()
+    .any(|f| git_dir.join(f).exists())
+    {
+        return Ok(ff_refused("operation", 0));
+    }
+
+    if !run(&["symbolic-ref", "-q", "HEAD"])?.status.success() {
+        return Ok(ff_refused("detached", 0));
+    }
+    let up = run(&[
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{upstream}",
+    ])?;
+    if !up.status.success() || String::from_utf8_lossy(&up.stdout).trim().is_empty() {
+        return Ok(ff_refused("noUpstream", 0));
+    }
+
+    let counts = run(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])?;
+    let (mut ahead, mut behind) = (0u32, 0u32);
+    if counts.status.success() {
+        let text = String::from_utf8_lossy(&counts.stdout).to_string();
+        let mut it = text
+            .split_whitespace()
+            .map(|n| n.parse::<u32>().unwrap_or(0));
+        ahead = it.next().unwrap_or(0);
+        behind = it.next().unwrap_or(0);
+    }
+    if behind == 0 {
+        return Ok(ff_refused("upToDate", 0));
+    }
+
+    // `--no-optional-locks`: this runs on a background tick and must not
+    // rewrite the index (see the note in useRepoPoller).
+    let status = run(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=no",
+    ])?;
+    let status_out = String::from_utf8_lossy(&status.stdout).to_string();
+    let mut tracked_edits = !status.status.success(); // unreadable is not "clean"
+    let mut conflicts = false;
+    for line in status_out.lines().filter(|l| l.len() >= 3) {
+        tracked_edits = true;
+        if FF_UNMERGED.contains(&&line[..2]) {
+            conflicts = true;
+        }
+    }
+    if conflicts {
+        return Ok(ff_refused("conflicts", behind));
+    }
+    if ahead > 0 {
+        return Ok(ff_refused("localCommits", behind));
+    }
+    if tracked_edits {
+        return Ok(ff_refused("trackedEdits", behind));
+    }
+
+    let branch = run(&["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|b| !b.is_empty());
+    let merge = run(&["merge", "--ff-only", "--no-stat", "@{upstream}"])?;
+    if merge.status.success() {
+        return Ok(FastForwardResult {
+            fast_forwarded: true,
+            reason: None,
+            stderr: None,
+            behind,
+            branch,
+        });
+    }
+    let stderr = String::from_utf8_lossy(&merge.stderr).trim().to_string();
+    Ok(FastForwardResult {
+        fast_forwarded: false,
+        reason: Some("gitRefused".to_string()),
+        stderr: Some(if stderr.is_empty() {
+            String::from_utf8_lossy(&merge.stdout).trim().to_string()
+        } else {
+            stderr
+        }),
+        behind,
+        branch,
+    })
+}
+
+/// Opt-in auto fast-forward (background, after the periodic fetch).
+///
+/// Takes the repo write lock, re-checks every repo-side condition under it,
+/// and only then runs `git merge --ff-only --no-stat @{upstream}`. Holding the
+/// lock is the point: multi-step write commands (snapshot then reset, …)
+/// serialize on it, and a background merge must not interleave inside one.
+#[tauri::command]
+pub(crate) async fn git_fast_forward_to_upstream(cwd: String) -> Result<FastForwardResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canon = safe_repo_path(cwd.trim(), ".").map_err(|e| format!("invalid cwd: {e}"))?;
+        let canon = canon.to_str().ok_or("cwd is not valid UTF-8")?.to_string();
+        let _repo = repo_lock::write(&cwd);
+        fast_forward_to_upstream_locked(&canon)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ─── Git rebase ────────────────────────────────────────────────
@@ -738,6 +1299,7 @@ pub(crate) async fn git_interactive_rebase(
     base: String,
     todo_lines: Vec<String>,
 ) -> Result<InteractiveRebaseResult, String> {
+    check_revision(&base)?;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let _repo = repo_lock::write(&cwd);
@@ -893,18 +1455,26 @@ pub(crate) async fn git_add_to_gitignore(cwd: String, path: String) -> Result<()
 
     let _repo = repo_lock::write(&cwd);
     let file = safe_repo_path(&cwd, ".gitignore")?;
-    let existing = std::fs::read_to_string(&file).unwrap_or_default();
+    // Bytes, not text: a file that is not UTF-8 must not read as empty, or the
+    // write below would replace everything it holds.
+    let mut next = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("Failed to read .gitignore: {}", e)),
+    };
 
-    if existing.lines().any(|l| l == entry) {
+    if next
+        .split(|b| *b == b'\n')
+        .any(|l| l.strip_suffix(b"\r").unwrap_or(l) == entry.as_bytes())
+    {
         return Ok(());
     }
 
-    let mut next = existing;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
+    if !next.is_empty() && !next.ends_with(b"\n") {
+        next.push(b'\n');
     }
-    next.push_str(&entry);
-    next.push('\n');
+    next.extend_from_slice(entry.as_bytes());
+    next.push(b'\n');
 
     std::fs::write(&file, next).map_err(|e| format!("Failed to write .gitignore: {}", e))
 }
@@ -918,6 +1488,10 @@ pub(crate) async fn git_discard(
     untracked: bool,
     snapshots_enabled: Option<bool>,
 ) -> Result<Option<crate::git::snapshot::SnapshotMeta>, String> {
+    // Without a name, `git clean -f` deletes every untracked file.
+    if paths.is_empty() {
+        return Ok(None);
+    }
     let _repo = repo_lock::write(&cwd);
     let snapshot = snapshot_before(
         &cwd,
@@ -926,7 +1500,7 @@ pub(crate) async fn git_discard(
         &format!("Discard {} file(s)", paths.len()),
     );
     if untracked {
-        let mut cmd = git_cmd();
+        let mut cmd = git_literal_cmd();
         cmd.arg("clean").arg("-f").arg("--").current_dir(&cwd);
         for p in &paths {
             cmd.arg(p);
@@ -939,7 +1513,7 @@ pub(crate) async fn git_discard(
             return Err(format!("git clean failed: {}", stderr));
         }
     } else {
-        let mut cmd = git_cmd();
+        let mut cmd = git_literal_cmd();
         cmd.arg("checkout").arg("--").current_dir(&cwd);
         for p in &paths {
             cmd.arg(p);
@@ -960,7 +1534,7 @@ pub(crate) async fn git_discard(
         let sub_paths = declared_submodule_paths(&cwd);
         let to_reset: Vec<&String> = paths.iter().filter(|p| sub_paths.contains(*p)).collect();
         if !to_reset.is_empty() {
-            let mut cmd = git_cmd();
+            let mut cmd = git_literal_cmd();
             cmd.args(["submodule", "update", "--force", "--"])
                 .current_dir(&cwd);
             for p in &to_reset {
@@ -981,31 +1555,15 @@ pub(crate) async fn git_discard(
 /// Paths of submodules declared in `.gitmodules`, relative to the repo root.
 /// Returns an empty set when there are no submodules.
 fn declared_submodule_paths(cwd: &str) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
     if !std::path::Path::new(cwd).join(".gitmodules").exists() {
-        return out;
+        return std::collections::HashSet::new();
     }
-    if let Ok(cfg) = git_cmd()
-        .args([
-            "config",
-            "--file",
-            ".gitmodules",
-            "--get-regexp",
-            r"\.path$",
-        ])
-        .current_dir(cwd)
-        .output()
-    {
-        if cfg.status.success() {
-            for line in String::from_utf8_lossy(&cfg.stdout).lines() {
-                // Each line: "submodule.<name>.path <value>"
-                if let Some((_, value)) = line.split_once(' ') {
-                    out.insert(value.trim().to_string());
-                }
-            }
-        }
-    }
-    out
+    submodules::gitmodules_entries(cwd)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, key, path)| key == "path" && !path.is_empty())
+        .map(|(_, _, path)| path)
+        .collect()
 }
 
 // ─── Git branches ──────────────────────────────────────────────
@@ -1023,7 +1581,7 @@ pub(crate) async fn git_branches(
             // KEEP IN SYNC with the same format/parse in dev-server.mjs
             // (handleRequest branch listing). Field order is positional — any
             // field add/reorder must be mirrored there and in the parser below.
-            &format!("--format=%(HEAD)%(refname:short)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)\x1f%(objectname:short) %(subject)\x1f%(committerdate:iso-strict)\x1f%(ahead-behind:{})", main_name),
+            &format!("--format=%(HEAD)%(refname)\x1f%(upstream:short)\x1f%(upstream:track,nobracket)\x1f%(objectname:short) %(subject)\x1f%(committerdate:iso-strict)\x1f%(ahead-behind:{})\x1f%(symref)", main_name),
         ])
         .current_dir(&cwd)
         .output()
@@ -1052,7 +1610,7 @@ pub(crate) async fn git_branches(
             continue;
         }
 
-        let name = parts[0].to_string();
+        let full_ref = parts[0];
         let upstream = if parts[1].is_empty() {
             None
         } else {
@@ -1098,15 +1656,22 @@ pub(crate) async fn git_branches(
             0
         };
 
-        if name.contains("HEAD ->") || name == "origin/HEAD" {
+        // Skip symbolic refs (`refs/remotes/<remote>/HEAD`) — not branches.
+        if parts.get(6).is_some_and(|s| !s.is_empty()) {
             continue;
         }
 
-        let is_remote = name.starts_with("origin/") || name.starts_with("remotes/");
-        let clean_name = if name.starts_with("remotes/") {
-            name.strip_prefix("remotes/").unwrap_or(&name).to_string()
-        } else {
-            name.clone()
+        // Classify from the full refname (any remote, not only "origin") and
+        // strip it to the display name: refs/heads/x → x, refs/remotes/o/x → o/x.
+        let (clean_name, is_remote) = match full_ref.strip_prefix("refs/remotes/") {
+            Some(n) => (n.to_string(), true),
+            None => (
+                full_ref
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(full_ref)
+                    .to_string(),
+                false,
+            ),
         };
 
         main_counts.insert(clean_name.clone(), main_count);
@@ -1151,6 +1716,10 @@ pub(crate) async fn git_create_branch(
     checkout: bool,
     start_point: Option<String>,
 ) -> Result<(), String> {
+    check_revision(&name)?;
+    if let Some(start) = &start_point {
+        check_revision(start)?;
+    }
     let _repo = repo_lock::write(&cwd);
     if checkout {
         let mut args = vec!["checkout", "-b", &name];
@@ -1204,6 +1773,8 @@ pub(crate) async fn git_switch_branch(
     name: String,
     snapshots_enabled: Option<bool>,
 ) -> Result<Option<crate::git::snapshot::SnapshotMeta>, String> {
+    // `origin/-f` is listed as `-f`, which drops uncommitted changes.
+    check_revision(&name)?;
     let _repo = repo_lock::write(&cwd);
     let snapshot = snapshot_before(
         &cwd,
@@ -1213,7 +1784,8 @@ pub(crate) async fn git_switch_branch(
     );
     let _t0 = Instant::now();
     let output = git_cmd()
-        .args(["checkout", &name])
+        // `--`: without a branch of that name, git would restore a file of it.
+        .args(["checkout", &name, "--"])
         .current_dir(&cwd)
         .output()
         .map_err(|e| format!("Failed to switch branch: {}", e))?;
@@ -1236,6 +1808,7 @@ pub(crate) async fn git_delete_branch(
     name: String,
     force: bool,
 ) -> Result<(), String> {
+    check_revision(&name)?;
     let _repo = repo_lock::write(&cwd);
     let flag = if force { "-D" } else { "-d" };
     let _t0 = Instant::now();
@@ -1263,9 +1836,15 @@ pub(crate) async fn git_delete_remote_branch(
     remote: String,
     name: String,
 ) -> Result<(), String> {
+    // The remote chose this name.
+    check_remote(&remote)?;
+    crate::stack::meta::validate_branch_name(&name)?;
+    // Outbound push (deletes a remote ref): serialize against other pushes to
+    // this repo, stay concurrent with reads. See `repo_lock::push`.
+    let _repo = repo_lock::push(&cwd);
     let _t0 = Instant::now();
     let output = git_cmd()
-        .args(["push", &remote, "--delete", &name])
+        .args(["push", &remote, "--delete", &format!("refs/heads/{name}")])
         .current_dir(&cwd)
         .output()
         .map_err(|e| format!("Failed to delete remote branch: {}", e))?;
@@ -1288,6 +1867,8 @@ pub(crate) async fn git_rename_branch(
     old_name: String,
     new_name: String,
 ) -> Result<(), String> {
+    check_revision(&old_name)?;
+    check_revision(&new_name)?;
     let output = git_cmd()
         .args(["branch", "-m", &old_name, &new_name])
         .current_dir(&cwd)
@@ -1479,7 +2060,13 @@ pub(crate) async fn git_stash_show(cwd: String, index: usize) -> Result<String, 
     let _repo = repo_lock::read(&cwd);
     let stash_ref = format!("stash@{{{}}}", index);
     let output = git_cmd()
-        .args(["stash", "show", "-p", &stash_ref])
+        .args(PATCH_CONFIG)
+        // GitWand stashes with `--include-untracked`: show those files too,
+        // whatever the user's config (older gits ignore the key).
+        .args(["-c", "stash.showIncludeUntracked=true"])
+        .args(["stash", "show", "-p", "--no-textconv"])
+        .args(PATCH_FLAGS)
+        .arg(&stash_ref)
         .current_dir(&cwd)
         .output()
         .map_err(|e| format!("Failed to show stash: {}", e))?;
@@ -1498,10 +2085,20 @@ pub(crate) async fn git_stash_show(cwd: String, index: usize) -> Result<String, 
 pub(crate) async fn git_cherry_pick(
     cwd: String,
     hashes: Vec<String>,
+    no_commit: Option<bool>,
 ) -> Result<GitPushPullResult, String> {
     let _repo = repo_lock::write(&cwd);
     let git = git_binary();
     let mut args = vec!["cherry-pick".to_string()];
+    // `--no-commit` lands the picked changes in the index and working tree
+    // instead of committing them ("cherry-pick as WIP"), so the user can
+    // reshape them before committing. Git records no CHERRY_PICK_HEAD in this
+    // mode, so there is no operation left in progress afterwards — even on a
+    // conflict: the conflicted files are left to resolve as plain WIP, and
+    // `cherry-pick --continue/--abort` has nothing to act on.
+    if no_commit.unwrap_or(false) {
+        args.push("--no-commit".to_string());
+    }
     args.extend(hashes);
 
     let _t0 = Instant::now();
@@ -1529,6 +2126,7 @@ pub(crate) async fn git_cherry_pick(
             stderr
         },
         conflicts: Some(has_conflicts),
+        refs_changed: None,
     })
 }
 
@@ -1540,6 +2138,7 @@ pub(crate) async fn git_checkout_commit(
     sha: String,
     snapshots_enabled: Option<bool>,
 ) -> Result<Option<crate::git::snapshot::SnapshotMeta>, String> {
+    check_revision(&sha)?;
     let _repo = repo_lock::write(&cwd);
     let snapshot = snapshot_before(
         &cwd,
@@ -1549,7 +2148,7 @@ pub(crate) async fn git_checkout_commit(
     );
     let _t0 = Instant::now();
     let output = git_cmd()
-        .args(["checkout", &sha])
+        .args(["checkout", &sha, "--"])
         .current_dir(&cwd)
         .output()
         .map_err(|e| format!("Failed to checkout commit: {}", e))?;
@@ -1568,6 +2167,51 @@ pub(crate) async fn git_checkout_commit(
     Ok(snapshot)
 }
 
+/// Prefix of the error `git_reset_to_commit` returns when `--keep` refuses
+/// because a local edit would be overwritten. What follows is the blocking
+/// paths, one per line; the frontend turns it into a translated message.
+pub(crate) const RESET_KEEP_BLOCKED_PREFIX: &str = "reset-keep-blocked:";
+
+/// Paths git named when `reset --keep` refused, or None when the failure is
+/// something else. Understands both the `Entry '…' not uptodate` and the
+/// `Your local changes to the following files would be overwritten` forms.
+fn reset_keep_blocked_files(stderr: &str) -> Option<Vec<String>> {
+    let mut files: Vec<String> = Vec::new();
+    let mut blocked = false;
+    let mut in_list = false;
+    for line in stderr.lines() {
+        if let Some(rest) = line.strip_prefix("error: Entry '") {
+            if let Some(end) = rest.rfind("' ") {
+                blocked = true;
+                in_list = false;
+                files.push(rest[..end].to_string());
+                continue;
+            }
+        }
+        if line.starts_with("error: Your local changes to the following files would be overwritten")
+            || line.starts_with(
+                "error: The following untracked working tree files would be overwritten",
+            )
+        {
+            blocked = true;
+            in_list = true;
+            continue;
+        }
+        if in_list {
+            if let Some(path) = line.strip_prefix('\t') {
+                files.push(path.to_string());
+            } else {
+                in_list = false;
+            }
+        }
+    }
+    if blocked {
+        Some(files)
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn git_reset_to_commit(
     cwd: String,
@@ -1575,6 +2219,13 @@ pub(crate) async fn git_reset_to_commit(
     mode: String,
     snapshots_enabled: Option<bool>,
 ) -> Result<Option<crate::git::snapshot::SnapshotMeta>, String> {
+    let flag = match mode.as_str() {
+        "soft" => "--soft",
+        "mixed" => "--mixed",
+        "hard" => "--hard",
+        "keep" => "--keep",
+        other => return Err(format!("Unknown reset mode: {}", other)),
+    };
     let _repo = repo_lock::write(&cwd);
     let snapshot = snapshot_before(
         &cwd,
@@ -1582,15 +2233,15 @@ pub(crate) async fn git_reset_to_commit(
         "reset",
         &format!("Reset {} to {}", mode, sha),
     );
-    let flag = match mode.as_str() {
-        "soft" => "--soft",
-        "hard" => "--hard",
-        _ => "--mixed",
-    };
     let _t0 = Instant::now();
-    let output = git_cmd()
-        .args(["reset", flag, &sha])
-        .current_dir(&cwd)
+    let mut cmd = git_cmd();
+    cmd.args(["reset", flag, &sha, "--"]).current_dir(&cwd);
+    if flag == "--keep" {
+        // The --keep stderr parser matches git's English wording, so pin the
+        // locale there only; other modes keep the user's translated messages.
+        cmd.env("LC_ALL", "C").env("LANGUAGE", "");
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("Failed to reset: {}", e))?;
     record_cmd(
@@ -1600,11 +2251,13 @@ pub(crate) async fn git_reset_to_commit(
         output.status.code().unwrap_or(-1),
     );
     if !output.status.success() {
-        return Err(format!(
-            "git reset {} failed: {}",
-            flag,
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if flag == "--keep" {
+            if let Some(files) = reset_keep_blocked_files(&stderr) {
+                return Err(format!("{}{}", RESET_KEEP_BLOCKED_PREFIX, files.join("\n")));
+            }
+        }
+        return Err(format!("git reset {} failed: {}", flag, stderr));
     }
     Ok(snapshot)
 }
@@ -1645,6 +2298,7 @@ pub(crate) async fn git_revert_commit(
             stderr
         },
         conflicts: Some(has_conflicts),
+        refs_changed: None,
     })
 }
 
@@ -1791,11 +2445,16 @@ pub(crate) async fn git_push_tags(
     mode: String,
     tag_name: Option<String>,
 ) -> Result<(), String> {
+    check_remote(&remote)?;
+    // Outbound push (tags): serialize against other pushes to this repo, stay
+    // concurrent with reads. See `repo_lock::push`.
+    let _repo = repo_lock::push(&cwd);
     let mut args = vec!["push".to_string(), remote.clone()];
     match mode.as_str() {
         "single" => {
             if let Some(name) = tag_name {
-                args.push(name);
+                check_revision(&name)?;
+                args.push(format!("refs/tags/{name}"));
             } else {
                 return Err("tag_name required for mode=single".into());
             }
@@ -1819,6 +2478,7 @@ pub(crate) async fn git_push_tags(
 
 #[tauri::command]
 pub(crate) async fn git_unpushed_tags(cwd: String, remote: String) -> Result<Vec<String>, String> {
+    check_remote(&remote)?;
     // Local tags
     let local_out = git_cmd()
         .args(["tag", "-l"])
@@ -1861,6 +2521,7 @@ pub(crate) async fn git_delete_remote_tag(
     remote: String,
     name: String,
 ) -> Result<(), String> {
+    check_remote(&remote)?;
     let output = git_cmd()
         .args(["push", &remote, "--delete", &format!("refs/tags/{}", name)])
         .current_dir(&cwd)
@@ -1882,6 +2543,7 @@ pub(crate) async fn git_conflict_check(
     cwd: String,
     target_branch: String,
 ) -> Result<ConflictRisk, String> {
+    check_revision(&target_branch)?;
     let git = git_binary();
 
     let base_out = hidden_cmd(&git)
@@ -1926,108 +2588,43 @@ pub(crate) async fn git_submodule_list(cwd: String) -> Result<Vec<SubmoduleEntry
         return Ok(Vec::new());
     }
 
-    let cfg_out = git_cmd()
-        .args(["config", "--file", ".gitmodules", "--list"])
-        .current_dir(&cwd)
-        .output()
-        .map_err(|e| format!("Failed to read .gitmodules: {}", e))?;
-
-    let mut url_map: HashMap<String, String> = HashMap::new();
-    let mut branch_map: HashMap<String, String> = HashMap::new();
-
-    if cfg_out.status.success() {
-        for line in String::from_utf8_lossy(&cfg_out.stdout).lines() {
-            if let Some(eq) = line.find('=') {
-                let key = &line[..eq];
-                let val = &line[eq + 1..];
-                if key.ends_with(".url") {
-                    let name = key
-                        .strip_prefix("submodule.")
-                        .and_then(|s| s.strip_suffix(".url"))
-                        .unwrap_or(key);
-                    url_map.insert(name.to_string(), val.to_string());
-                } else if key.ends_with(".branch") {
-                    let name = key
-                        .strip_prefix("submodule.")
-                        .and_then(|s| s.strip_suffix(".branch"))
-                        .unwrap_or(key);
-                    branch_map.insert(name.to_string(), val.to_string());
-                }
+    let declared = submodules::gitmodules_entries(&cwd)?;
+    let mut urls = submodules::by_path(&declared, "url");
+    let mut branches = submodules::by_path(&declared, "branch");
+    Ok(submodules::submodule_states(&cwd)?
+        .into_iter()
+        .map(|state| SubmoduleEntry {
+            url: urls.remove(&state.path).unwrap_or_default(),
+            branch: branches.remove(&state.path),
+            status: match state.mark {
+                '-' => "uninitialized",
+                '+' => "modified",
+                _ => "clean",
             }
-        }
-    }
+            .to_string(),
+            path: state.path,
+            sha: state.sha,
+        })
+        .collect())
+}
 
-    let mut path_to_name: HashMap<String, String> = HashMap::new();
-    if cfg_out.status.success() {
-        for line in String::from_utf8_lossy(&cfg_out.stdout).lines() {
-            if let Some(eq) = line.find('=') {
-                let key = &line[..eq];
-                let val = &line[eq + 1..];
-                if key.ends_with(".path") {
-                    let name = key
-                        .strip_prefix("submodule.")
-                        .and_then(|s| s.strip_suffix(".path"))
-                        .unwrap_or(key);
-                    path_to_name.insert(val.to_string(), name.to_string());
-                }
-            }
-        }
-    }
-
-    let status_out = git_cmd()
-        .args(["submodule", "status"])
-        .current_dir(&cwd)
-        .output()
-        .map_err(|e| format!("Failed to get submodule status: {}", e))?;
-
-    let mut entries: Vec<SubmoduleEntry> = Vec::new();
-
-    for line in String::from_utf8_lossy(&status_out.stdout).lines() {
-        if line.len() < 42 {
-            continue;
-        }
-        let prefix = &line[..1];
-        let rest = &line[1..];
-        let mut parts = rest.splitn(2, ' ');
-        let sha = parts.next().unwrap_or("").to_string();
-        let path_and_rest = parts.next().unwrap_or("");
-        let path = path_and_rest
-            .split_once(' ')
-            .map(|(p, _)| p)
-            .unwrap_or(path_and_rest)
-            .to_string();
-
-        let status = match prefix {
-            "-" => "uninitialized",
-            "+" => "modified",
-            _ => "clean",
-        }
-        .to_string();
-
-        let name = path_to_name
-            .get(&path)
-            .cloned()
-            .unwrap_or_else(|| path.clone());
-        let url = url_map.get(&name).cloned().unwrap_or_default();
-        let branch = branch_map.get(&name).cloned();
-
-        entries.push(SubmoduleEntry {
-            path,
-            url,
-            sha,
-            branch,
-            status,
-        });
-    }
-
-    Ok(entries)
+/// What is at `path` below the repository, before it is opened as a tab of its
+/// own: opening runs git there. See `git::submodules`.
+#[tauri::command]
+pub(crate) async fn git_check_embedded_repo(
+    cwd: String,
+    path: String,
+) -> Result<submodules::EmbeddedRepo, String> {
+    let _repo = repo_lock::read(&cwd);
+    submodules::check_embedded_repo(&cwd, &path)
 }
 
 /// Fetch each initialized submodule's remote and report those whose tracked
 /// branch tip is ahead of the currently checked-out commit ("New update").
 ///
-/// This performs network I/O (one `git fetch` per submodule) and is intended
-/// to be called on demand (when the Submodules hub opens), never on a poll.
+/// This performs network I/O (one `git fetch` per submodule). `App.vue` calls
+/// it each time a repository is opened, and on an explicit refresh, never on a
+/// poll: what `.gitmodules` says reaches git without the user asking.
 /// Submodules that are offline / unreachable are skipped silently.
 #[tauri::command]
 pub(crate) async fn git_submodule_check_updates(
@@ -2039,73 +2636,18 @@ pub(crate) async fn git_submodule_check_updates(
         return Ok(Vec::new());
     }
 
-    // Map submodule path → configured branch (if any) from .gitmodules.
-    let cfg_out = git_cmd()
-        .args(["config", "--file", ".gitmodules", "--list"])
-        .current_dir(&cwd)
-        .output()
-        .map_err(|e| format!("Failed to read .gitmodules: {}", e))?;
-
-    let mut name_branch: HashMap<String, String> = HashMap::new();
-    let mut name_path: HashMap<String, String> = HashMap::new();
-    if cfg_out.status.success() {
-        for line in String::from_utf8_lossy(&cfg_out.stdout).lines() {
-            if let Some(eq) = line.find('=') {
-                let key = &line[..eq];
-                let val = &line[eq + 1..];
-                if let Some(name) = key
-                    .strip_prefix("submodule.")
-                    .and_then(|s| s.strip_suffix(".branch"))
-                {
-                    name_branch.insert(name.to_string(), val.to_string());
-                } else if let Some(name) = key
-                    .strip_prefix("submodule.")
-                    .and_then(|s| s.strip_suffix(".path"))
-                {
-                    name_path.insert(name.to_string(), val.to_string());
-                }
-            }
-        }
-    }
-    let path_branch: HashMap<String, String> = name_path
-        .iter()
-        .filter_map(|(name, path)| name_branch.get(name).map(|b| (path.clone(), b.clone())))
+    let path_branch = submodules::by_path(&submodules::gitmodules_entries(&cwd)?, "branch");
+    let paths: Vec<String> = submodules::submodule_states(&cwd)?
+        .into_iter()
+        .filter(|state| state.mark != '-')
+        .map(|state| state.path)
         .collect();
-
-    // Collect initialized submodule paths (lines not prefixed with '-').
-    let status_out = git_cmd()
-        .args(["submodule", "status"])
-        .current_dir(&cwd)
-        .output()
-        .map_err(|e| format!("Failed to get submodule status: {}", e))?;
-
-    let mut paths: Vec<String> = Vec::new();
-    for line in String::from_utf8_lossy(&status_out.stdout).lines() {
-        if line.len() < 42 || line.starts_with('-') {
-            continue; // too short or uninitialized
-        }
-        let rest = &line[1..];
-        let mut parts = rest.splitn(2, ' ');
-        let _sha = parts.next().unwrap_or("");
-        let path_and_rest = parts.next().unwrap_or("");
-        let path = path_and_rest
-            .split_once(' ')
-            .map(|(p, _)| p)
-            .unwrap_or(path_and_rest)
-            .to_string();
-        if !path.is_empty() {
-            paths.push(path);
-        }
-    }
 
     let updates: Vec<SubmoduleUpdate> = paths
         .into_par_iter()
         .filter_map(|path| {
-            // Resolve + validate the submodule working directory.
-            let sub_dir = safe_repo_path(&cwd, &path).ok()?;
-            if !sub_dir.join(".git").exists() {
-                return None;
-            }
+            safe_repo_path(&cwd, &path).ok()?;
+            let sub_dir = submodules::submodule_dir(&cwd, &path).ok()??;
             let configured = path_branch.get(&path).cloned();
             submodule_behind(&sub_dir, configured.as_deref())
                 .filter(|&behind| behind > 0)
@@ -2123,7 +2665,10 @@ pub(crate) async fn git_submodule_check_updates(
 /// Fetch a submodule's remote and return how many commits `HEAD` is behind the
 /// tracked branch tip. Returns `None` when the comparison can't be made
 /// (offline, no remote, detached with no tracking branch, etc.).
-fn submodule_behind(sub_dir: &std::path::Path, configured_branch: Option<&str>) -> Option<u32> {
+pub(super) fn submodule_behind(
+    sub_dir: &std::path::Path,
+    configured_branch: Option<&str>,
+) -> Option<u32> {
     // Per-submodule write guard: a submodule is a separate working tree with its
     // own `.git/index.lock`. Two concurrent `git_submodule_updates` polls would
     // otherwise race the same submodule's fetch. Keyed on the submodule path, so
@@ -2132,9 +2677,11 @@ fn submodule_behind(sub_dir: &std::path::Path, configured_branch: Option<&str>) 
     // Resolve the upstream ref to compare against.
     let upstream: String = match configured_branch {
         Some(b) => {
+            // `.gitmodules` comes with the clone.
+            crate::stack::meta::validate_branch_name(b).ok()?;
             // Fetch just the configured branch, then compare to origin/<branch>.
             let _ = git_cmd()
-                .args(["fetch", "--quiet", "origin", b])
+                .args(["fetch", "--quiet", "origin", &format!("refs/heads/{b}")])
                 .current_dir(sub_dir)
                 .output()
                 .ok()?;
@@ -2233,8 +2780,9 @@ pub(crate) async fn git_submodule_update_one(cwd: String, path: String) -> Resul
     // Validate the submodule path stays inside the repo before passing it on.
     safe_repo_path(&cwd, &path)?;
     let _repo = repo_lock::write(&cwd);
+    submodules::submodule_dir(&cwd, &path)?;
 
-    let output = git_cmd()
+    let output = git_literal_cmd()
         .args([
             "submodule",
             "update",
@@ -2262,9 +2810,10 @@ pub(crate) async fn git_submodule_add(
     url: String,
     path: String,
 ) -> Result<(), String> {
+    check_new_folder_name(&path)?;
     let _repo = repo_lock::write(&cwd);
-    let output = git_cmd()
-        .args(["submodule", "add", &url, &path])
+    let output = git_literal_cmd()
+        .args(["submodule", "add", "--", &url, &path])
         .current_dir(&cwd)
         .output()
         .map_err(|e| format!("Failed to add submodule: {}", e))?;
@@ -2287,10 +2836,9 @@ pub(crate) async fn git_submodule_branches(
     // Lock on the superproject cwd (same key submodule mutations use) so this
     // read can't race a concurrent `submodule update` rebuilding sub_dir.
     let _repo = repo_lock::read(&cwd);
-    let sub_dir = std::path::Path::new(&cwd).join(&submodule_path);
-    if !sub_dir.exists() {
+    let Some(sub_dir) = submodules::submodule_dir(&cwd, &submodule_path)? else {
         return Ok(Vec::new());
-    }
+    };
 
     let output = git_cmd()
         .args(["branch", "--format=%(HEAD)%(refname:short)"])
@@ -2337,36 +2885,21 @@ pub(crate) async fn git_commit_submodule_changes(
         return Ok(HashMap::new());
     }
 
-    // Collect declared submodule paths from .gitmodules.
-    let cfg_out = git_cmd()
-        .args(["config", "--file", ".gitmodules", "--get-regexp", "path"])
-        .current_dir(&cwd)
-        .output()
-        .map_err(|e| format!("Failed to read .gitmodules: {}", e))?;
-
-    let mut sub_paths: Vec<String> = Vec::new();
-    if cfg_out.status.success() {
-        for line in String::from_utf8_lossy(&cfg_out.stdout).lines() {
-            // "submodule.<name>.path <path>"
-            if let Some((_, path)) = line.split_once(' ') {
-                let p = path.trim().to_string();
-                if !p.is_empty() {
-                    sub_paths.push(p);
-                }
-            }
-        }
-    }
+    let sub_paths = declared_submodule_paths(&cwd);
     if sub_paths.is_empty() {
         return Ok(HashMap::new());
     }
 
-    // `git log --raw --no-abbrev -- <paths>` emits, per commit, a header line
-    // we control via --format, then raw diff lines. Gitlink changes look like:
-    //   :160000 160000 <oldsha> <newsha> M\t<path>
+    // `git log --raw -z -- <paths>` emits, per commit, a header we control via
+    // --format, then for each change its modes and hashes and its exact path,
+    // all ended by a NUL. Gitlink changes look like:
+    //   :160000 160000 <oldsha> <newsha> M\0<path>\0
     let mut args: Vec<String> = vec![
+        "--literal-pathspecs".into(),
         "log".into(),
         "--format=GWCOMMIT:%H".into(),
         "--raw".into(),
+        "-z".into(),
         "--no-abbrev".into(),
         "--no-renames".into(),
     ];
@@ -2391,18 +2924,20 @@ pub(crate) async fn git_commit_submodule_changes(
     let mut map: HashMap<String, Vec<CommitSubmoduleChange>> = HashMap::new();
     let mut current: Option<String> = None;
 
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if let Some(sha) = line.strip_prefix("GWCOMMIT:") {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut tokens = stdout.split('\0');
+    while let Some(token) = tokens.next() {
+        // A line feed separates a commit's header from its changes.
+        let meta = token.trim_start_matches('\n');
+        if let Some(sha) = meta.strip_prefix("GWCOMMIT:") {
             current = Some(sha.to_string());
             continue;
         }
-        if !line.starts_with(':') {
+        if !meta.starts_with(':') {
             continue;
         }
-        // ":160000 160000 <old> <new> M\t<path>"
-        let (meta, path) = match line.split_once('\t') {
-            Some((m, p)) => (m, p.to_string()),
-            None => continue,
+        let Some(path) = tokens.next().map(str::to_string) else {
+            break;
         };
         let fields: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
         if fields.len() < 4 {
@@ -2447,7 +2982,7 @@ pub(crate) async fn git_worktree_list(cwd: String) -> Result<Vec<WorktreeEntry>,
 /// Factoring this out keeps the "command bodies never call one another"
 /// invariant true (see `git/repo_lock.rs`) so the non-reentrant `RwLock` can
 /// never be re-acquired on the same repo from a single command.
-fn list_worktrees(cwd: &str) -> Result<Vec<WorktreeEntry>, String> {
+pub(crate) fn list_worktrees(cwd: &str) -> Result<Vec<WorktreeEntry>, String> {
     let output = git_cmd()
         .args(["worktree", "list", "--porcelain"])
         .current_dir(cwd)
@@ -2530,6 +3065,8 @@ pub(crate) async fn git_worktree_add(
     branch: String,
     new_branch: Option<String>,
 ) -> Result<WorktreeEntry, String> {
+    check_new_folder_name(&path)?;
+    check_revision(&branch)?;
     // Note, create folders if they dont exist.
     let target_path = std::path::Path::new(&path);
     if let Some(parent) = target_path.parent() {
@@ -2592,15 +3129,33 @@ pub(crate) async fn git_worktree_remove(
     path: String,
     force: Option<bool>,
 ) -> Result<(), String> {
+    git_worktree_remove_impl(&cwd, &path, force)
+}
+
+/// Kept for compatibility; the app removes through `worktree_remove`. Still
+/// refuses an untouchable worktree (v3.13, spec §7.1).
+pub(crate) fn git_worktree_remove_impl(
+    cwd: &str,
+    path: &str,
+    force: Option<bool>,
+) -> Result<(), String> {
+    if let (Ok(root), Ok(wt)) = (
+        crate::git::safe_repo_path(cwd.trim(), "."),
+        crate::git::safe_repo_path(path.trim(), "."),
+    ) {
+        if let Ok(report) = crate::worktree::guard::guard(&root, &wt) {
+            crate::worktree::guard::refuse_untouchable(&report, &wt)?;
+        }
+    }
     let mut cmd = git_cmd();
     cmd.arg("worktree").arg("remove");
     if force.unwrap_or(false) {
         cmd.arg("--force");
     }
-    cmd.arg(&path);
+    cmd.arg(path);
 
     let output = cmd
-        .current_dir(&cwd)
+        .current_dir(cwd)
         .output()
         .map_err(|e| format!("Failed to remove worktree: {}", e))?;
 
@@ -2613,21 +3168,20 @@ pub(crate) async fn git_worktree_remove(
     Ok(())
 }
 
+/// Forgets the worktrees of `paths` whose folder is gone: the ones the user was
+/// shown, never every absent one as `git worktree prune` does. One that came
+/// back or was locked since stays.
 #[tauri::command]
-pub(crate) async fn git_worktree_prune(cwd: String) -> Result<(), String> {
-    let output = git_cmd()
-        .args(["worktree", "prune"])
-        .current_dir(&cwd)
-        .output()
-        .map_err(|e| format!("Failed to prune worktrees: {}", e))?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "git worktree prune failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+pub(crate) async fn git_worktree_prune(cwd: String, paths: Vec<String>) -> Result<(), String> {
+    let failed: Vec<String> = paths
+        .iter()
+        .filter_map(|p| crate::worktree::forget::forget_named(cwd.as_ref(), p.as_ref()).err())
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("\n"))
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -2895,6 +3449,7 @@ pub(crate) async fn git_clone(
     if url_trim.starts_with('-') {
         return Err("Invalid URL".to_string());
     }
+    check_clone_destination(&dest_trim)?;
 
     let _t0 = Instant::now();
 
@@ -3081,7 +3636,7 @@ mod clone_fetch_channel_tests {
             .to_string();
 
         let (channel, received) = collecting_channel();
-        let result = tauri::async_runtime::block_on(git_fetch(repo.cwd(), channel))
+        let result = tauri::async_runtime::block_on(git_fetch(repo.cwd(), channel, None))
             .expect("git_fetch failed");
         assert!(result.success, "fetch should succeed: {}", result.message);
 
@@ -3168,6 +3723,44 @@ mod clone_fetch_channel_tests {
         );
     }
 
+    /// #287 follow-up: the 30 s background fetch forced a log reload every
+    /// time, which cut the Git Tree back to the viewed depth and refilled it,
+    /// even when the fetch brought nothing. `refs_changed` tells the caller.
+    #[test]
+    fn git_fetch_reports_whether_refs_changed() {
+        let bare = make_bare_remote();
+        let repo = TempRepo::new();
+        repo.write("a.txt", "1");
+        repo.commit_all("c1");
+        repo.git_ok(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.git_ok(&["push", "-q", "origin", "main"]);
+        repo.git_ok(&["fetch", "-q", "origin"]);
+
+        let (channel, _) = collecting_channel();
+        let idle = tauri::async_runtime::block_on(git_fetch(repo.cwd(), channel, None)).unwrap();
+        assert!(idle.success, "{}", idle.message);
+        assert_eq!(
+            idle.refs_changed,
+            Some(false),
+            "a fetch that brings nothing changes no ref"
+        );
+
+        let pusher = TempRepo::new();
+        pusher.git_ok(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        pusher.git_ok(&["fetch", "-q", "origin", "main"]);
+        pusher.git_ok(&["reset", "-q", "--hard", "origin/main"]);
+        pusher.write("b.txt", "2");
+        pusher.commit_all("c2");
+        pusher.git_ok(&["push", "-q", "origin", "main"]);
+
+        let (channel, _) = collecting_channel();
+        let moved = tauri::async_runtime::block_on(git_fetch(repo.cwd(), channel, None)).unwrap();
+        assert!(moved.success, "{}", moved.message);
+        assert_eq!(moved.refs_changed, Some(true), "origin/main moved");
+
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
     #[test]
     fn git_fetch_reports_failure_without_a_done_event() {
         let repo = TempRepo::new();
@@ -3178,7 +3771,7 @@ mod clone_fetch_channel_tests {
         // silent no-op that exits 0.)
         repo.git_ok(&["remote", "add", "origin", "/no/such/path"]);
         let (channel, received) = collecting_channel();
-        let result = tauri::async_runtime::block_on(git_fetch(repo.cwd(), channel))
+        let result = tauri::async_runtime::block_on(git_fetch(repo.cwd(), channel, None))
             .expect("git_fetch command itself should not error");
         assert!(!result.success, "fetch with no remote must fail");
         assert!(!result.message.is_empty(), "failure must carry a message");
@@ -3233,6 +3826,152 @@ mod clone_fetch_channel_tests {
         let _ = std::fs::remove_dir_all(&bare);
         let _ = std::fs::remove_dir_all(&dest);
     }
+
+    /// A repository whose tracked files are the inside of a git folder,
+    /// cloned as `<parent>/.git`, makes every plain folder below `<parent>` a
+    /// working tree of it: git then runs the commands its `config` names.
+    #[test]
+    fn git_clone_refuses_to_make_a_git_folder() {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let parent = std::env::temp_dir().join(format!(
+            "gitwand-clone-git-folder-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(parent.join("plain")).unwrap();
+        let parent = TempRepo { path: parent };
+        let parent = parent.path.as_path();
+        let marker = parent.join("ran");
+        let seed = TempRepo::new();
+        seed.write("HEAD", "ref: refs/heads/main\n");
+        seed.write(
+            "config",
+            &format!(
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfsmonitor = \"touch '{}'; false\"\n",
+                marker.display().to_string().replace('\\', "/")
+            ),
+        );
+        seed.write("objects/keep", "");
+        seed.write("refs/keep", "");
+        seed.commit_all("looks like a git folder");
+
+        let mut names = vec![".git", ".GIT", ".git/", ".git/sub"];
+        if cfg!(windows) {
+            names.extend([".git.", ".git ", "git~1", ".git::$INDEX_ALLOCATION"]);
+        }
+        for name in names {
+            let dest = format!("{}/{}", parent.display(), name);
+            let (channel, _) = collecting_channel();
+            let result =
+                tauri::async_runtime::block_on(git_clone(seed.cwd(), dest.clone(), channel));
+            // What the user would do next, in a neighbouring plain folder.
+            let _ = git_cmd()
+                .args(["status"])
+                .current_dir(parent.join("plain"))
+                .output();
+            assert!(!marker.exists(), "git ran the cloned config for {dest}");
+            let err = result.expect_err(&dest);
+            assert!(err.contains("reserved by Git"), "{dest}: {err}");
+            assert!(!parent.join(".git").exists(), "{dest} was created");
+        }
+    }
+
+    #[test]
+    fn submodules_and_worktrees_refuse_a_git_folder_name() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "1");
+        repo.commit_all("c1");
+        let err = tauri::async_runtime::block_on(git_submodule_add(
+            repo.cwd(),
+            repo.cwd(),
+            "sub/.git".to_string(),
+        ))
+        .unwrap_err();
+        assert!(err.contains("reserved by Git"), "{err}");
+        let err = tauri::async_runtime::block_on(git_worktree_add(
+            repo.cwd(),
+            repo.path.join("wt/.GIT").to_string_lossy().into_owned(),
+            "main".to_string(),
+            Some("b".to_string()),
+        ))
+        .err()
+        .unwrap();
+        assert!(err.contains("reserved by Git"), "{err}");
+        assert!(!repo.path.join("sub").exists() && !repo.path.join("wt").exists());
+        assert!(check_new_folder_name("/r/.git/tree").is_ok());
+    }
+
+    #[test]
+    fn git_folder_names() {
+        for name in [
+            ".git",
+            ".GIT",
+            ".Git",
+            ".git.",
+            ".git ",
+            ".git. .",
+            "git~1",
+            "GIT~1",
+            ".git::$INDEX_ALLOCATION",
+            ".git:x",
+            ".g\u{200c}it",
+            "\u{feff}.git",
+        ] {
+            assert!(is_git_folder_name(name), "{name:?}");
+        }
+        for name in [
+            "git",
+            ".github",
+            ".gitignore",
+            "repo.git",
+            "git~2",
+            "my.git",
+            ".gitwand",
+            "",
+            ".",
+        ] {
+            assert!(!is_git_folder_name(name), "{name:?}");
+        }
+    }
+}
+
+/// True for a folder name git could take for its own `.git`: any case, the
+/// Windows spellings of the same folder (trailing dots and spaces, `git~1`,
+/// an alternate stream), and the invisible characters HFS+ ignores.
+pub(crate) fn is_git_folder_name(name: &str) -> bool {
+    let visible: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(*c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect();
+    let base = visible.split(':').next().unwrap_or_default();
+    let base = base.trim_end_matches(['.', ' ']).to_lowercase();
+    base == ".git" || base == "git~1"
+}
+
+/// Refuse to create a submodule or a worktree named like a git folder: the
+/// plain folders beside it would become its working tree.
+pub(crate) fn check_new_folder_name(path: &str) -> Result<(), String> {
+    match std::path::Path::new(path).file_name() {
+        Some(n) if is_git_folder_name(&n.to_string_lossy()) => {
+            Err(format!("This folder name is reserved by Git: {path}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Refuse a destination that is, or is inside, a git folder.
+fn check_clone_destination(dest: &str) -> Result<(), String> {
+    let reserved = std::path::Path::new(dest).components().any(|c| match c {
+        std::path::Component::Normal(n) => is_git_folder_name(&n.to_string_lossy()),
+        _ => false,
+    });
+    if reserved {
+        Err(format!("This folder name is reserved by Git: {dest}"))
+    } else {
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -3248,6 +3987,7 @@ pub(crate) async fn gh_fork(url: String, parent_dir: String) -> Result<String, S
 
     let repo_name = repo_name_from_url(url_trim)
         .ok_or_else(|| "Could not derive repo name from URL".to_string())?;
+    check_clone_destination(&format!("{parent_trim}/{repo_name}"))?;
 
     let output = hidden_cmd("gh")
         .args([
@@ -3756,6 +4496,7 @@ pub(crate) async fn git_branch_top_authors(
         let results: Vec<BranchTopAuthor> = branches
             .into_par_iter()
             .filter_map(|branch| {
+                check_revision(&branch).ok()?;
                 // Commits unique to this branch first; fall back to the branch's
                 // full history when that range is empty (the base branch itself,
                 // or a branch with nothing ahead of base).
@@ -3913,8 +4654,18 @@ pub(crate) async fn set_git_config(git_path: String) -> Result<(), String> {
 #[tauri::command]
 pub(crate) async fn get_conflicted_files(cwd: String) -> Result<Vec<String>, String> {
     let _repo = repo_lock::read(&cwd);
+    // `-z` => NUL-terminated, verbatim paths; `core.quotePath=false` too, so a
+    // non-ASCII name matches the one `git status` gives ("café.txt", not
+    // `"caf\303\251.txt"`), whatever the user's config.
     let output = git_cmd()
-        .args(["diff", "--name-only", "--diff-filter=U"])
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=U",
+        ])
         .current_dir(&cwd)
         .output()
         .map_err(|e| format!("Failed to run git: {}", e))?;
@@ -3925,8 +4676,7 @@ pub(crate) async fn get_conflicted_files(cwd: String) -> Result<Vec<String>, Str
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let files: Vec<String> = stdout
-        .trim()
-        .split('\n')
+        .split('\0')
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect();
@@ -4008,9 +4758,10 @@ pub(crate) async fn get_tree_conflicts(
 
 // ─── Tree conflict resolution ────────────────────────────────
 
-/// Run a git command (args array, no shell interpolation) in `cwd`, mapping failure to a message.
+/// Run a git command (args array, no shell interpolation, paths taken literally)
+/// in `cwd`, mapping failure to a message.
 fn run_git_checked(cwd: &str, args: &[&str], what: &str) -> Result<(), String> {
-    let output = git_cmd()
+    let output = git_literal_cmd()
         .args(args)
         .current_dir(cwd)
         .output()
@@ -4022,10 +4773,41 @@ fn run_git_checked(cwd: &str, args: &[&str], what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The commit a side of a conflicted submodule records; `None` for a file.
+fn submodule_side(cwd: &str, path: &str, stage: &str) -> Option<String> {
+    let out = git_literal_cmd()
+        .args(["ls-files", "-u", "-z", "--", path])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    let listed = String::from_utf8_lossy(&out.stdout).to_string();
+    // <mode> <sha> <stage>\t<path>
+    listed.split('\0').find_map(|entry| {
+        let (meta, name) = entry.split_once('\t')?;
+        let mut parts = meta.split(' ');
+        let (mode, sha, n) = (parts.next()?, parts.next()?, parts.next()?);
+        (name == path && mode == "160000" && n == stage).then(|| sha.to_string())
+    })
+}
+
 /// Synchronous implementation — tested directly to avoid async test runtimes.
 fn apply_tree_resolution(cwd: &str, path: &str, choice: &str) -> Result<(), String> {
     // Guard against path traversal; we still pass the *relative* path to git.
-    let _ = safe_repo_path(cwd, path)?;
+    safe_repo_entry(cwd, path)?;
+    // `checkout --theirs` leaves a submodule where it is, and `add` would then
+    // record the commit checked out in it, whichever side was chosen. Its folder
+    // is not touched: "update" in the submodule list brings it there.
+    let stage = if choice == "ours" { "2" } else { "3" };
+    if matches!(choice, "ours" | "theirs") {
+        if let Some(sha) = submodule_side(cwd, path, stage) {
+            let info = format!("160000,{sha},{path}");
+            return run_git_checked(
+                cwd,
+                &["update-index", "--add", "--cacheinfo", &info],
+                "update-index",
+            );
+        }
+    }
     match choice {
         "ours" => {
             run_git_checked(cwd, &["checkout", "--ours", "--", path], "checkout --ours")?;
@@ -4054,6 +4836,78 @@ pub(crate) async fn resolve_tree_conflict(
     choice: String,
 ) -> Result<(), String> {
     apply_tree_resolution(&cwd, &path, &choice)
+}
+
+// ─── Conflict markers left on disk ───────────────────────────
+
+/// The length of the markers git writes in `path`: `conflict-marker-size` of
+/// .gitattributes, 7 when it is not a positive number.
+fn conflict_marker_size(cwd: &str, path: &str) -> Result<usize, String> {
+    let out = git_cmd()
+        .args(["check-attr", "-z", "conflict-marker-size", "--", path])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("git check-attr: {}", why.trim()));
+    }
+    // <path> NUL <attribute> NUL <value> NUL
+    let value = out.stdout.split(|b| *b == 0).nth(2).unwrap_or_default();
+    let digits = value.iter().take_while(|b| b.is_ascii_digit()).count();
+    let size = std::str::from_utf8(&value[..digits])
+        .ok()
+        .and_then(|n| n.parse::<i32>().ok());
+    Ok(size.filter(|n| *n > 0).map_or(7, |n| n as usize))
+}
+
+/// Whether a line of `bytes` opens or closes a conflict in a file whose markers
+/// are `size` long now. Git may have written it with the default length, when
+/// the merge itself brought `size`, and writes one character more when both
+/// sides renamed the file.
+fn has_marker_line(bytes: &[u8], size: usize) -> bool {
+    // Without its NULs, UTF-16 reads like the rest.
+    let bytes: Vec<u8> = bytes.iter().copied().filter(|b| *b != 0).collect();
+    bytes.split(|b| *b == b'\n').any(|line| {
+        let Some(c) = line.first().filter(|c| matches!(c, b'<' | b'>')) else {
+            return false;
+        };
+        let n = line.iter().take_while(|b| *b == c).count();
+        [7, 8, size, size + 1].contains(&n)
+            && matches!(line.get(n), None | Some(b' ' | b'\t' | b'\r'))
+    })
+}
+
+/// Those of `paths`, named from the root of the checkout as
+/// `get_conflicted_files` does, whose file on disk still holds conflict markers.
+/// In their bytes: `git diff --check` skips a file declared `-diff`, as lockfiles and
+/// snapshots often are. A file that is there and cannot be read is an error,
+/// not a file without markers.
+#[tauri::command]
+pub(crate) async fn leftover_conflict_markers(
+    cwd: String,
+    paths: Vec<String>,
+) -> Result<Vec<String>, String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let _repo = repo_lock::read(&cwd);
+    let top = crate::combined::replay::toplevel(&cwd)?;
+    let mut left = Vec::new();
+    for path in paths {
+        safe_repo_entry(&top, &path)?;
+        match std::path::Path::new(&top).join(&path).symlink_metadata() {
+            // Neither a link nor a submodule holds markers of its own.
+            Ok(m) if !m.is_file() => continue,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+            Err(e) => return Err(format!("{path}: {e}")),
+        }
+        let bytes =
+            std::fs::read(safe_repo_path(&top, &path)?).map_err(|e| format!("{path}: {e}"))?;
+        if has_marker_line(&bytes, conflict_marker_size(&top, &path)?) {
+            left.push(path);
+        }
+    }
+    Ok(left)
 }
 
 // ─── Reconstruct content conflict from index stages ──────────
@@ -4128,7 +4982,8 @@ fn reconstruct_conflict_impl(cwd: &str, path: &str) -> Result<ReconstructedConfl
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        // Strict, like `read_file`: this text gets resolved and written back.
+        String::from_utf8(out.stdout).map_err(|_| format!("{} is not valid UTF-8", path))
     })();
 
     let _ = std::fs::remove_dir_all(&dir); // always clean up
@@ -4387,8 +5242,13 @@ pub(crate) async fn detect_monorepo(cwd: String) -> Result<MonorepoInfo, String>
 
 #[tauri::command]
 pub(crate) async fn read_gitwandrc(cwd: String) -> String {
-    let cwd_path = std::path::Path::new(&cwd);
+    read_gitwandrc_text(std::path::Path::new(&cwd))
+}
 
+/// Raw text of a directory's GitWand config: `.gitwandrc`, then
+/// `.gitwandrc.json`, then the `gitwand` object of `package.json`. Empty when
+/// none exists.
+pub(crate) fn read_gitwandrc_text(cwd_path: &std::path::Path) -> String {
     // 1. .gitwandrc
     let rc_path = cwd_path.join(".gitwandrc");
     if rc_path.exists() {
@@ -4498,19 +5358,23 @@ pub(crate) async fn gh_current_user() -> Result<String, String> {
 // readers don't think it's missing the prefix by accident.
 #[tauri::command]
 pub(crate) async fn pr_files(cwd: String, number: i64) -> Result<Vec<String>, String> {
-    if let Some(tok) = crate::commands::github_api::settings_github_token() {
-        return crate::commands::github_api::rest_pr_files(&cwd, number, &tok);
+    if let Some(r) = crate::commands::github_api::with_rest_pr(&cwd, |tok| {
+        crate::commands::github_api::rest_pr_files(&cwd, number, tok)
+    }) {
+        return r;
     }
-    let output = hidden_cmd("gh")
-        .args([
-            "pr",
-            "view",
-            &number.to_string(),
-            "--json",
-            "files",
-            "--jq",
-            "[.files[].path]",
-        ])
+    // The base repo, not `gh`'s remote-name guess (#298).
+    let mut cmd = crate::commands::gh::gh_base_cmd(&cwd)?;
+    cmd.args([
+        "pr",
+        "view",
+        &number.to_string(),
+        "--json",
+        "files",
+        "--jq",
+        "[.files[].path]",
+    ]);
+    let output = cmd
         .current_dir(&cwd)
         .output()
         .map_err(|e| format!("Failed to run gh pr view: {}", e))?;
@@ -4736,6 +5600,96 @@ pub(crate) async fn open_in_editor(
         .spawn()
         .map_err(|e| format!("Failed to open editor '{}': {}", editor_cmd, e))?;
     Ok(())
+}
+
+// ─── Reveal in the OS file manager (Files view, v3.11.2) ─────
+
+/// What `reveal_in_file_manager` opens, after `safe_repo_path`: a path that
+/// exists inside the repo. A symlink leading out of the repo canonicalizes
+/// outside it and is refused like any other escape.
+fn reveal_target(cwd: &str, path: &str) -> Result<std::path::PathBuf, String> {
+    let full = safe_repo_path(cwd, path)?;
+    if !full.exists() {
+        return Err(format!("Path not found: {}", path));
+    }
+    Ok(full)
+}
+
+/// The forge tokens `hidden_cmd` hands to every child (for `gh`/`glab`). A
+/// file manager has no use for them, so reveal strips them (AGENTS.md: pass
+/// only the env a child process needs).
+const FORGE_TOKEN_VARS: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITLAB_TOKEN",
+    "GITLAB_ACCESS_TOKEN",
+];
+
+fn strip_forge_tokens(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    for var in FORGE_TOKEN_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// Show a working-tree path in the OS file manager. macOS and Windows select
+/// the item; Linux has no portable "select", so it opens the parent folder
+/// through the same opener chain as `open_url` (AppImage-safe env, exit
+/// status checked).
+#[tauri::command]
+pub(crate) async fn reveal_in_file_manager(cwd: String, path: String) -> Result<(), String> {
+    let target = reveal_target(&cwd, &path)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        strip_forge_tokens(&mut hidden_cmd("open"))
+            .arg("-R")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal {}: {}", path, e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // `canonicalize` yields a verbatim `\\?\C:\…` path, which Explorer
+        // does not understand.
+        let raw = target.to_string_lossy().to_string();
+        let plain = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", rest)
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            raw
+        };
+        // Explorer parses its own command line: `/select,` must be followed by
+        // the quoted path inside the same argument, which `arg()` would wrap
+        // in quotes as a whole. A Windows path cannot contain `"`.
+        strip_forge_tokens(&mut hidden_cmd("explorer"))
+            .raw_arg(format!("/select,\"{}\"", plain))
+            .spawn()
+            .map_err(|e| format!("Failed to reveal {}: {}", path, e))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let dir = target.parent().unwrap_or(&target).to_path_buf();
+        let openers: [(&str, &[&str]); 3] =
+            [("xdg-open", &[]), ("gio", &["open"]), ("kde-open5", &[])];
+        let mut errors: Vec<String> = Vec::new();
+        for (bin, prefix) in openers {
+            let mut cmd = hidden_cmd(bin);
+            strip_forge_tokens(&mut cmd).args(prefix).arg(&dir);
+            sanitize_appimage_search_paths(&mut cmd);
+            match try_open_linux(cmd, bin) {
+                Ok(()) => return Ok(()),
+                Err(e) => errors.push(e),
+            }
+        }
+        Err(format!("Failed to reveal {}: {}", path, errors.join("; ")))
+    }
 }
 
 // ─── Transparent command log ──────────────────────────────────
@@ -4999,6 +5953,107 @@ mod tree_conflict_tests {
     }
 
     #[test]
+    fn resolve_takes_the_side_of_a_submodule() {
+        for (choice, side) in [("ours", "main"), ("theirs", "topic")] {
+            let repo = TempRepo::new();
+            repo.write("a.txt", "a\n");
+            repo.commit_all("base");
+            let out = |args: &[&str]| String::from_utf8(repo.git(args).stdout).unwrap();
+            let link = |branch: &str, message: &str| {
+                repo.git_ok(&["checkout", "-q", "-B", branch]);
+                repo.git_ok(&["commit", "-q", "--allow-empty", "-m", message]);
+                let sha = out(&["rev-parse", "HEAD"]).trim().to_string();
+                let info = format!("160000,{sha},sub");
+                repo.git_ok(&["update-index", "--add", "--cacheinfo", &info]);
+                repo.git_ok(&["commit", "-q", "-m", "link"]);
+                sha
+            };
+            link("main", "one");
+            let theirs = link("topic", "two");
+            repo.git_ok(&["checkout", "-q", "main"]);
+            let ours = link("main", "three");
+            let _ = repo.git(&["merge", "--no-edit", "topic"]);
+            assert!(out(&["ls-files", "-u"]).contains("sub"));
+
+            apply_tree_resolution(&repo.cwd(), "sub", choice).unwrap();
+
+            let sha = if side == "main" { &ours } else { &theirs };
+            assert_eq!(
+                out(&["ls-files", "-s", "--", "sub"]).trim(),
+                format!("160000 {sha} 0\tsub"),
+                "{choice}"
+            );
+        }
+    }
+
+    /// Wherever it leads: a file of the repository, nothing, or out of it.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_takes_the_side_of_a_symlink() {
+        let outside = std::env::temp_dir().to_string_lossy().to_string();
+        for (ours, theirs) in [("t2", "t3"), ("no2", "no3"), (outside.as_str(), "t3")] {
+            for (choice, target) in [("ours", ours), ("theirs", theirs)] {
+                let repo = TempRepo::new();
+                let link = |to: &str, message: &str| {
+                    let at = repo.path.join("link");
+                    let _ = std::fs::remove_file(&at);
+                    std::os::unix::fs::symlink(to, &at).unwrap();
+                    repo.commit_all(message);
+                };
+                repo.write("t2", "two");
+                repo.write("t3", "three");
+                link("t1", "base");
+                repo.git_ok(&["checkout", "-q", "-b", "topic"]);
+                link(theirs, "theirs");
+                repo.git_ok(&["checkout", "-q", "main"]);
+                link(ours, "ours");
+                let _ = repo.git(&["merge", "--no-edit", "topic"]);
+
+                apply_tree_resolution(&repo.cwd(), "link", choice).unwrap();
+
+                let at = std::fs::read_link(repo.path.join("link")).unwrap();
+                assert_eq!(at, std::path::Path::new(target), "{choice}");
+                assert!(repo.git(&["ls-files", "-u"]).stdout.is_empty());
+                let text = |p: &str| std::fs::read_to_string(repo.path.join(p)).unwrap();
+                assert_eq!((text("t2"), text("t3")), ("two".into(), "three".into()));
+            }
+        }
+    }
+
+    /// From a sub-folder too: always from the root, as `git diff` names them.
+    #[test]
+    fn conflicted_files_are_named_exactly() {
+        let repo = TempRepo::new();
+        std::fs::create_dir_all(repo.path.join("sub")).unwrap();
+        let files = ["café.ts", "sp ace.txt", "sub/été.txt"];
+        let commit = |text: &str| {
+            for f in files {
+                repo.write(f, text);
+            }
+            repo.commit_all(text);
+        };
+        commit("base\n");
+        repo.git_ok(&["checkout", "-q", "-b", "topic"]);
+        commit("theirs\n");
+        repo.git_ok(&["checkout", "-q", "main"]);
+        commit("ours\n");
+        repo.git_ok(&["config", "core.quotePath", "true"]);
+        let _ = repo.git(&["merge", "--no-edit", "topic"]);
+
+        for cwd in [repo.path.clone(), repo.path.join("sub")] {
+            let cwd = cwd.to_str().unwrap().to_string();
+            let named = tauri::async_runtime::block_on(get_conflicted_files(cwd)).unwrap();
+            assert_eq!(named, files);
+        }
+        // The status under a scope, which goes through the CLI.
+        let status = crate::commands::read::git_status_cli(repo.cwd(), Some("sub".into())).unwrap();
+        assert_eq!(status.conflicted, ["sub/été.txt"]);
+        // And the prediction of a conflict.
+        let changed = crate::git::git_changed_files(&git_binary(), &repo.cwd(), "main", "topic");
+        assert_eq!(changed.unwrap(), files);
+    }
+
+    #[test]
     fn resolve_rejects_unknown_choice() {
         let repo = TempRepo::new();
         make_modify_delete(&repo);
@@ -5067,6 +6122,31 @@ mod tree_conflict_tests {
             !rec.wt_matches_side,
             "working tree matches neither side → manual edit"
         );
+    }
+
+    /// The rebuilt text is resolved and written back, so a side that is not
+    /// UTF-8 is an error, never U+FFFD (the working tree itself can be valid).
+    #[test]
+    fn reconstruct_refuses_a_side_that_is_not_utf8() {
+        let repo = TempRepo::new();
+        repo.write(".gitattributes", "*.txt -merge\n");
+        repo.write("f.txt", "a\n");
+        repo.commit_all("base");
+        repo.git_ok(&["checkout", "-q", "-b", "side"]);
+        std::fs::write(repo.path.join("f.txt"), b"th\xe9\n").unwrap();
+        repo.commit_all("theirs");
+        repo.git_ok(&["checkout", "-q", "-"]);
+        repo.write("f.txt", "ours\n");
+        repo.commit_all("ours");
+        let _ = Command::new(git_binary())
+            .args(["merge", "side"])
+            .current_dir(&repo.path)
+            .output()
+            .unwrap();
+        let err = reconstruct_conflict_impl(&repo.cwd(), "f.txt")
+            .err()
+            .expect("a Latin-1 side must be refused");
+        assert!(err.contains("UTF-8"), "{err}");
     }
 
     // ── Remote selection + unpushed-tag detection ─────────────
@@ -5177,6 +6257,295 @@ mod tree_conflict_tests {
         );
 
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    // ── Publish-push recovery: "reference already exists" ───────────────
+    //
+    // The raw error the user hit:
+    //   ! [remote rejected] HEAD -> feat
+    //     (cannot lock ref 'refs/heads/feat': reference already exists)
+    //
+    // Root cause is a concurrent-push race: two --set-upstream pushes of the
+    // same brand-new branch both read the remote advertisement *before* either
+    // commits its ref, so both send a *create* (old-oid 0000…). One wins; the
+    // other's create hits an already-existing ref and is rejected. GitWand's
+    // frontend recovers by fetching (which populates the remote-tracking ref)
+    // then retrying — git then sends an *update* instead of a create.
+    //
+    // These tests drive the real `git_push` / `git_fetch` commands the
+    // recovery orchestrates, against real repos + a bare remote.
+
+    fn remote_sha(bare: &std::path::Path, rev: &str) -> String {
+        let out = Command::new(git_binary())
+            .args(["rev-parse", rev])
+            .current_dir(bare)
+            .output()
+            .expect("git rev-parse spawn");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A bare remote whose pre-receive hook sleeps, widening the race window so
+    /// two concurrent pushes both read the advertisement before either commits.
+    #[cfg(unix)]
+    fn make_slow_bare_remote() -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bare = make_bare_remote();
+        let hook = bare.join("hooks/pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 0\n").expect("write hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod hook");
+        bare
+    }
+
+    /// Clone `bare`, configure identity, and create an identical `feat` commit
+    /// (fixed author/committer dates → deterministic, identical SHA across
+    /// clones, mirroring the same branch double-pushed). Returns the clone path.
+    #[cfg(unix)]
+    fn clone_with_identical_feat(bare: &std::path::Path, name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gitwand-race-{}-{}-{}",
+            std::process::id(),
+            name,
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let run_in = |cwd: &PathBuf, args: &[&str]| {
+            let out = Command::new(git_binary())
+                .args(args)
+                .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00")
+                .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00")
+                .current_dir(cwd)
+                .output()
+                .unwrap_or_else(|e| panic!("git {:?} spawn: {}", args, e));
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let out = Command::new(git_binary())
+            .args(["clone", "-q", bare.to_str().unwrap(), dir.to_str().unwrap()])
+            .output()
+            .expect("clone spawn");
+        assert!(
+            out.status.success(),
+            "clone: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        run_in(&dir, &["config", "user.name", "Test"]);
+        run_in(&dir, &["config", "user.email", "test@example.com"]);
+        run_in(&dir, &["config", "commit.gpgsign", "false"]);
+        run_in(&dir, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(dir.join("feat.txt"), "feature\n").unwrap();
+        run_in(&dir, &["add", "-A"]);
+        run_in(&dir, &["commit", "-q", "-m", "feat commit"]);
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_push_recovers_from_concurrent_ref_already_exists() {
+        let bare = make_slow_bare_remote();
+        // Seed main so the remote is non-empty and both clones share a base.
+        let seed = TempRepo::new();
+        seed.write("a.txt", "1");
+        seed.commit_all("c1 base");
+        seed.git_ok(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        seed.git_ok(&["push", "-q", "origin", "main"]);
+
+        let a = clone_with_identical_feat(&bare, "A");
+        let b = clone_with_identical_feat(&bare, "B");
+        let feat_sha = remote_sha(&a, "HEAD"); // identical in both clones
+
+        // Fire both --set-upstream pushes concurrently. The sleeping hook keeps
+        // both in-flight until after they've read the (feat-less) advertisement,
+        // so both attempt a create. Exactly one wins.
+        let (ca, cb) = (
+            a.to_str().unwrap().to_string(),
+            b.to_str().unwrap().to_string(),
+        );
+        let (ra, rb) = std::thread::scope(|s| {
+            let ta = s.spawn(|| {
+                tauri::async_runtime::block_on(git_push(ca.clone(), Some(true), None, None, None))
+            });
+            let tb = s.spawn(|| {
+                tauri::async_runtime::block_on(git_push(cb.clone(), Some(true), None, None, None))
+            });
+            (ta.join().unwrap().unwrap(), tb.join().unwrap().unwrap())
+        });
+
+        // One push won, one lost with the ref-exists rejection.
+        let winners = [&ra, &rb].iter().filter(|r| r.success).count();
+        let loser = [(&ra, &a), (&rb, &b)].into_iter().find(|(r, _)| !r.success);
+        assert_eq!(
+            winners, 1,
+            "exactly one concurrent push must win (a: success={} '{}', b: success={} '{}')",
+            ra.success, ra.message, rb.success, rb.message
+        );
+        let (loser_res, loser_dir) = loser.expect("one push must lose the race");
+        assert!(
+            loser_res
+                .message
+                .to_lowercase()
+                .contains("reference already exists"),
+            "loser must fail with the ref-exists rejection, got: {}",
+            loser_res.message
+        );
+        assert_eq!(
+            remote_sha(&bare, "feat"),
+            feat_sha,
+            "the winner published feat"
+        );
+
+        // Recovery: fetch populates the tracking ref, retry becomes a no-op
+        // update (identical SHA) and succeeds.
+        let loser_cwd = loser_dir.to_str().unwrap().to_string();
+        tauri::async_runtime::block_on(git_fetch(
+            loser_cwd.clone(),
+            tauri::ipc::Channel::new(|_| Ok(())),
+            None,
+        ))
+        .expect("git_fetch failed");
+        let retry =
+            tauri::async_runtime::block_on(git_push(loser_cwd, Some(true), None, None, None))
+                .expect("retry git_push command failed");
+        assert!(
+            retry.success,
+            "retry after fetch must succeed, got: {}",
+            retry.message
+        );
+        assert_eq!(
+            remote_sha(&bare, "feat"),
+            feat_sha,
+            "feat still published, unchanged"
+        );
+
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_same_repo_pushes_are_serialized_and_both_succeed() {
+        // The in-process fix: `git_push` holds a per-repo push mutex, so two
+        // pushes to the *same* repo can't race into a create collision. Fire
+        // two --set-upstream pushes of the same branch concurrently against a
+        // slow remote — with the mutex they serialize (the second sees the ref
+        // the first published and no-ops), so BOTH succeed. Without it, one
+        // would fail with "reference already exists".
+        let bare = make_slow_bare_remote();
+        let seed = TempRepo::new();
+        seed.write("a.txt", "1");
+        seed.commit_all("c1 base");
+        seed.git_ok(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        seed.git_ok(&["push", "-q", "origin", "main"]);
+
+        let repo = clone_with_identical_feat(&bare, "same");
+        let feat_sha = remote_sha(&repo, "HEAD");
+        let cwd = repo.to_str().unwrap().to_string();
+
+        let (r1, r2) = std::thread::scope(|s| {
+            let c1 = cwd.clone();
+            let c2 = cwd.clone();
+            let t1 = s.spawn(move || {
+                tauri::async_runtime::block_on(git_push(c1, Some(true), None, None, None))
+            });
+            let t2 = s.spawn(move || {
+                tauri::async_runtime::block_on(git_push(c2, Some(true), None, None, None))
+            });
+            (t1.join().unwrap().unwrap(), t2.join().unwrap().unwrap())
+        });
+
+        assert!(
+            r1.success && r2.success,
+            "both same-repo pushes must succeed (serialized): r1 success={} '{}', r2 success={} '{}'",
+            r1.success, r1.message, r2.success, r2.message
+        );
+        assert_eq!(remote_sha(&bare, "feat"), feat_sha, "feat published");
+
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn publish_push_retry_after_fetch_never_clobbers_a_diverged_remote() {
+        // Safety guard on the recovery: the retry reuses the caller's `force`
+        // flag (here false), so a remote branch that diverged is still rejected
+        // as non-fast-forward after the fetch — nothing is silently overwritten.
+        let repo = TempRepo::new();
+        repo.write("a.txt", "1");
+        repo.commit_all("c1 base");
+        let bare = make_bare_remote();
+        repo.git_ok(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.git_ok(&["checkout", "-q", "-b", "feat"]);
+        repo.write("b.txt", "2");
+        repo.commit_all("c2 feat");
+        repo.git_ok(&["push", "-q", "-u", "origin", "feat"]);
+
+        // Advance origin/feat from a second clone so it diverges from local.
+        let other = make_bare_remote(); // reuse unique-dir helper for a temp path
+        let _ = std::fs::remove_dir_all(&other);
+        Command::new(git_binary())
+            .args([
+                "clone",
+                "-q",
+                bare.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ])
+            .output()
+            .expect("clone spawn");
+        let run = |args: &[&str]| {
+            let out = Command::new(git_binary())
+                .args(args)
+                .current_dir(&other)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["config", "user.name", "Other"]);
+        run(&["config", "user.email", "other@example.com"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["checkout", "-q", "feat"]);
+        std::fs::write(other.join("remote-only.txt"), "x").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "remote diverges"]);
+        run(&["push", "-q", "origin", "feat"]);
+        let diverged = remote_sha(&bare, "feat");
+
+        // Local: lose tracking, add a conflicting local commit → non-ff.
+        repo.git_ok(&["branch", "--unset-upstream", "feat"]);
+        repo.git_ok(&["update-ref", "-d", "refs/remotes/origin/feat"]);
+        repo.write("c.txt", "3");
+        repo.commit_all("c3 local-only");
+
+        // fetch → retry (non-force) must stay rejected, remote preserved.
+        tauri::async_runtime::block_on(git_fetch(
+            repo.cwd(),
+            tauri::ipc::Channel::new(|_| Ok(())),
+            None,
+        ))
+        .unwrap();
+        let retry =
+            tauri::async_runtime::block_on(git_push(repo.cwd(), Some(true), None, None, None))
+                .unwrap();
+        assert!(
+            !retry.success,
+            "non-fast-forward retry must stay rejected, not clobber"
+        );
+        assert_eq!(
+            remote_sha(&bare, "feat"),
+            diverged,
+            "remote branch preserved — nothing lost"
+        );
+
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&other);
     }
 }
 
@@ -5452,6 +6821,59 @@ mod default_branch_setting_tests {
     }
 
     #[test]
+    fn git_branches_skips_remote_head_symref() {
+        let repo = TempRepo::new_trunk();
+        let bare = make_bare_remote("gitwand-remote-head-bare");
+        repo.git_ok(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        repo.git_ok(&["push", "-q", "-u", "origin", "trunk"]);
+        // Creates refs/remotes/origin/HEAD -> origin/trunk, which
+        // `%(refname:short)` renders as the bare "origin".
+        repo.git_ok(&["remote", "set-head", "origin", "trunk"]);
+
+        let branches = tauri::async_runtime::block_on(git_branches(repo.cwd(), None))
+            .expect("git_branches must succeed");
+        assert!(
+            !branches
+                .iter()
+                .any(|b| b.name == "origin" || b.name == "origin/HEAD"),
+            "remote HEAD symref must not be listed as a branch: {:?}",
+            branches.iter().map(|b| &b.name).collect::<Vec<_>>()
+        );
+        assert!(branches
+            .iter()
+            .any(|b| b.is_remote && b.name == "origin/trunk"));
+
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn git_branches_flags_non_origin_remote_branches_as_remote() {
+        let repo = TempRepo::new_trunk();
+        let bare = make_bare_remote("gitwand-upstream-remote-bare");
+        repo.git_ok(&["remote", "add", "upstream", bare.to_str().unwrap()]);
+        repo.git_ok(&["push", "-q", "upstream", "trunk"]);
+        repo.git_ok(&["fetch", "-q", "upstream"]);
+
+        let branches = tauri::async_runtime::block_on(git_branches(repo.cwd(), None))
+            .expect("git_branches must succeed");
+        let up = branches
+            .iter()
+            .find(|b| b.name == "upstream/trunk")
+            .expect("upstream/trunk listed");
+        assert!(
+            up.is_remote,
+            "branch of a non-origin remote must be flagged remote"
+        );
+        let local = branches
+            .iter()
+            .find(|b| b.name == "trunk")
+            .expect("trunk listed");
+        assert!(!local.is_remote);
+
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
     fn git_branch_top_authors_no_longer_fails_when_mainline_is_not_main_or_master() {
         let repo = TempRepo::new_trunk();
         repo.git_ok(&["checkout", "-q", "-b", "feature"]);
@@ -5542,6 +6964,24 @@ mod stash_and_tag_date_tests {
             self.git_ok(&["add", "-A"]);
             self.git_ok(&["commit", "-q", "-m", msg]);
         }
+    }
+
+    #[test]
+    fn stash_show_ignores_user_patch_config() {
+        let repo = TempRepo::new();
+        repo.write("é t.txt", "v1\n");
+        repo.commit_all("base");
+        repo.write("é t.txt", "v2\n");
+        repo.write("untracked.txt", "u\n");
+        repo.git_ok(&["stash", "push", "-q", "-u", "-m", "s"]);
+        let show = || tauri::async_runtime::block_on(git_stash_show(repo.cwd(), 0)).unwrap();
+        let clean = show();
+        assert!(clean.contains("diff --git a/é t.txt b/é t.txt"), "{clean}");
+        assert!(clean.contains("untracked.txt"), "{clean}");
+        for (k, v) in crate::git::HOSTILE_PATCH_CONFIG {
+            repo.git_ok(&["config", k, v]);
+        }
+        assert_eq!(show(), clean);
     }
 
     #[test]
@@ -5780,6 +7220,83 @@ mod snapshot_hook_tests {
     }
 
     #[test]
+    fn keep_reset_moves_head_and_preserves_unrelated_local_edit() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "v1\n");
+        repo.write("b.txt", "b1\n");
+        repo.commit_all("c1");
+        repo.write("a.txt", "v2\n");
+        repo.commit_all("c2");
+        // Local edit on a file the reset does not touch.
+        repo.write("b.txt", "local edit\n");
+
+        tauri::async_runtime::block_on(git_reset_to_commit(
+            repo.cwd(),
+            "HEAD~1".to_string(),
+            "keep".to_string(),
+            Some(false),
+        ))
+        .expect("keep reset should succeed");
+
+        assert_eq!(repo.read("a.txt"), "v1\n");
+        assert_eq!(repo.read("b.txt"), "local edit\n");
+    }
+
+    #[test]
+    fn keep_reset_refuses_and_discards_nothing_when_an_edit_would_be_overwritten() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "v1\n");
+        repo.commit_all("c1");
+        repo.write("a.txt", "v2\n");
+        repo.commit_all("c2");
+        repo.write("a.txt", "local edit\n");
+        let head_before = repo.git(&["rev-parse", "HEAD"]).stdout;
+
+        let err = tauri::async_runtime::block_on(git_reset_to_commit(
+            repo.cwd(),
+            "HEAD~1".to_string(),
+            "keep".to_string(),
+            Some(false),
+        ))
+        .expect_err("keep reset must refuse");
+
+        assert!(
+            err.starts_with(RESET_KEEP_BLOCKED_PREFIX),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("a.txt"), "must name the file: {err}");
+        assert_eq!(repo.read("a.txt"), "local edit\n");
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]).stdout, head_before);
+    }
+
+    #[test]
+    fn reset_rejects_an_unknown_mode() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "v1\n");
+        repo.commit_all("c1");
+        let err = tauri::async_runtime::block_on(git_reset_to_commit(
+            repo.cwd(),
+            "HEAD".to_string(),
+            "bogus".to_string(),
+            Some(false),
+        ))
+        .expect_err("unknown mode must be refused");
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn reset_keep_blocked_files_parses_git_stderr() {
+        let a = "error: Entry 'a.txt' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision 'HEAD~1'.\n";
+        assert_eq!(reset_keep_blocked_files(a), Some(vec!["a.txt".to_string()]));
+        let b = "error: Your local changes to the following files would be overwritten by reset:\n\tx/y.txt\n\tz.txt\nPlease commit your changes or stash them before you reset.\nAborting\n";
+        assert_eq!(
+            reset_keep_blocked_files(b),
+            Some(vec!["x/y.txt".to_string(), "z.txt".to_string()])
+        );
+        assert_eq!(reset_keep_blocked_files("fatal: bad revision 'zz'\n"), None);
+    }
+
+    #[test]
     fn switch_branch_takes_a_snapshot_first() {
         let repo = TempRepo::new();
         repo.write("a.txt", "v1\n");
@@ -6003,5 +7520,547 @@ mod operation_action_tests {
         assert!(operation_action_args("merge", "quit").is_err());
         // An argument that would be read as an option must never reach git.
         assert!(operation_action_args("--upload-pack=evil", "abort").is_err());
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::{reveal_target, strip_forge_tokens, FORGE_TOKEN_VARS};
+
+    #[test]
+    fn strip_forge_tokens_removes_every_forge_token_from_the_child_env() {
+        let mut cmd = std::process::Command::new("true");
+        for var in FORGE_TOKEN_VARS {
+            cmd.env(var, "secret");
+        }
+        strip_forge_tokens(&mut cmd);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for var in FORGE_TOKEN_VARS {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(var), None)),
+                "{} still reaches the child",
+                var
+            );
+        }
+        assert_eq!(
+            FORGE_TOKEN_VARS,
+            [
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GITLAB_TOKEN",
+                "GITLAB_ACCESS_TOKEN"
+            ]
+        );
+    }
+
+    fn temp_repo(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gitwand-reveal-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("a.rs"), "").unwrap();
+        dir
+    }
+
+    #[test]
+    fn reveal_target_resolves_an_existing_path_inside_the_repo() {
+        let repo = temp_repo("ok");
+        let cwd = repo.to_string_lossy().to_string();
+        let target = reveal_target(&cwd, "src/a.rs").unwrap();
+        assert!(target.ends_with("src/a.rs"));
+        assert!(target.is_absolute());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn reveal_target_refuses_paths_outside_the_repo() {
+        let repo = temp_repo("escape");
+        let cwd = repo.to_string_lossy().to_string();
+        let err = reveal_target(&cwd, "../").unwrap_err();
+        assert!(err.contains("path escapes cwd"), "{err}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(std::env::temp_dir(), repo.join("link-out")).unwrap();
+            let err = reveal_target(&cwd, "link-out").unwrap_err();
+            assert!(err.contains("path escapes cwd"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn reveal_target_reports_a_missing_path() {
+        let repo = temp_repo("missing");
+        let cwd = repo.to_string_lossy().to_string();
+        assert_eq!(
+            reveal_target(&cwd, "src/gone.rs").unwrap_err(),
+            "Path not found: src/gone.rs"
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+}
+
+#[cfg(test)]
+mod force_with_lease_tests {
+    use super::force_with_lease_arg;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn builds_an_explicit_lease() {
+        assert_eq!(
+            force_with_lease_arg("feat/x", SHA).unwrap(),
+            format!("--force-with-lease=refs/heads/feat/x:{SHA}")
+        );
+    }
+
+    #[test]
+    fn rejects_bad_sha() {
+        assert!(force_with_lease_arg("feat", "HEAD").is_err());
+        assert!(force_with_lease_arg("feat", &SHA[..39]).is_err());
+        assert!(force_with_lease_arg("feat", &SHA.replace('0', "g")).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_branch() {
+        for b in [
+            "", "-f", "a b", "a:b", "a..b", "a~1", "a\\b", "a\nb", "x/", "a@{1}",
+        ] {
+            assert!(force_with_lease_arg(b, SHA).is_err(), "{b:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_push_force_tests {
+    use super::*;
+    use crate::worktree::test_support::{git_at, TempRepo};
+
+    /// `feature` published from `repo` (tracking `origin/feature`), plus a
+    /// second clone (`<sandbox>/mate`) of the same remote, as a collaborator.
+    fn published() -> (TempRepo, PathBuf, PathBuf) {
+        let repo = TempRepo::new();
+        let bare = repo.add_bare_origin();
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.commit("f.txt", "1\n", "feature 1");
+        repo.git(&["push", "-q", "-u", "origin", "feature"]);
+        git_at(
+            &repo.sandbox,
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "feature",
+                bare.to_str().unwrap(),
+                "mate",
+            ],
+        );
+        let mate = repo.sandbox.join("mate");
+        git_at(&mate, &["config", "user.name", "Mate"]);
+        git_at(&mate, &["config", "user.email", "mate@example.com"]);
+        git_at(&mate, &["config", "commit.gpgsign", "false"]);
+        (repo, bare, mate)
+    }
+
+    fn force_push(repo: &TempRepo, lease: Option<(&str, &str)>) -> GitPushPullResult {
+        tauri::async_runtime::block_on(git_push(
+            repo.path.to_str().unwrap().to_string(),
+            None,
+            Some(true),
+            lease.map(|l| l.0.to_string()),
+            lease.map(|l| l.1.to_string()),
+        ))
+        .unwrap()
+    }
+
+    fn has_force_if_includes() -> bool {
+        supports_force_if_includes(crate::stack::guard::git_version())
+    }
+
+    #[test]
+    fn force_if_includes_needs_git_2_30() {
+        assert!(!supports_force_if_includes(None));
+        assert!(!supports_force_if_includes(Some((2, 29))));
+        assert!(supports_force_if_includes(Some((2, 30))));
+        assert!(supports_force_if_includes(Some((3, 0))));
+    }
+
+    /// The background fetch brought a collaborator's commit into
+    /// `origin/feature`; the user rewrote their branch without ever pulling
+    /// it. A bare `--force-with-lease` would compare with the fetched tip and
+    /// overwrite it.
+    #[test]
+    fn refuses_to_overwrite_a_fetched_commit_never_integrated() {
+        if !has_force_if_includes() {
+            return;
+        }
+        let (repo, bare, mate) = published();
+        std::fs::write(mate.join("m.txt"), "mate\n").unwrap();
+        git_at(&mate, &["add", "-A"]);
+        git_at(&mate, &["commit", "-q", "-m", "mate"]);
+        git_at(&mate, &["push", "-q", "origin", "feature"]);
+        let theirs = git_at(&bare, &["rev-parse", "feature"]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.write("f.txt", "2\n");
+        repo.git(&["commit", "-q", "-a", "--amend", "-m", "feature 1 amended"]);
+
+        let r = force_push(&repo, None);
+        assert!(!r.success, "{}", r.message);
+        assert_eq!(git_at(&bare, &["rev-parse", "feature"]), theirs);
+    }
+
+    /// Rewriting one's own published commits (amend, rebase) still pushes.
+    #[test]
+    fn force_pushes_a_rewrite_of_the_users_own_commits() {
+        let (repo, bare, _mate) = published();
+        repo.write("f.txt", "2\n");
+        repo.git(&["commit", "-q", "-a", "--amend", "-m", "feature 1 amended"]);
+        let local = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["fetch", "-q", "origin"]);
+
+        let r = force_push(&repo, None);
+        assert!(r.success, "{}", r.message);
+        assert_eq!(git_at(&bare, &["rev-parse", "feature"]), local);
+    }
+
+    /// `push.default=upstream` with an upstream named differently: the
+    /// explicit lease must name the branch the push updates (`topic`), not the
+    /// local one (`feature`), which the remote does not have.
+    #[test]
+    fn an_explicit_lease_names_the_push_destination() {
+        let (repo, bare, _mate) = published();
+        repo.git(&["push", "-q", "origin", "feature:topic"]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.git(&["branch", "-q", "--set-upstream-to=origin/topic"]);
+        repo.git(&["config", "push.default", "upstream"]);
+        let judged = repo.git(&["rev-parse", "origin/topic"]);
+        repo.write("f.txt", "2\n");
+        repo.git(&["commit", "-q", "-a", "--amend", "-m", "amended"]);
+        let local = repo.git(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            push_destination(repo.path.to_str().unwrap(), "feature"),
+            PushDest::Branch("topic".to_string())
+        );
+
+        let r = force_push(&repo, Some(("feature", &judged)));
+        assert!(r.success, "{}", r.message);
+        assert_eq!(git_at(&bare, &["rev-parse", "topic"]), local);
+    }
+
+    /// A publish (`--set-upstream origin HEAD`) of a branch already on origin
+    /// leases the tip the user was shown, under the local name.
+    #[test]
+    fn a_publish_force_push_leases_the_local_name_on_origin() {
+        let repo = TempRepo::new();
+        let bare = repo.add_bare_origin();
+        repo.git(&["checkout", "-q", "-b", "fresh"]);
+        repo.commit("f.txt", "1\n", "fresh 1");
+        repo.git(&["push", "-q", "origin", "fresh"]);
+        repo.git(&["fetch", "-q", "origin"]);
+        let shown = repo.git(&["rev-parse", "origin/fresh"]);
+        repo.write("f.txt", "2\n");
+        repo.git(&["commit", "-q", "-a", "--amend", "-m", "fresh amended"]);
+        let local = repo.git(&["rev-parse", "HEAD"]);
+        let publish = |sha: &str| {
+            tauri::async_runtime::block_on(git_push(
+                repo.path.to_str().unwrap().to_string(),
+                Some(true),
+                Some(true),
+                Some("fresh".to_string()),
+                Some(sha.to_string()),
+            ))
+            .unwrap()
+        };
+        let stale = publish(&"0".repeat(40));
+        assert!(!stale.success, "{}", stale.message);
+        let r = publish(&shown);
+        assert!(r.success, "{}", r.message);
+        assert_eq!(git_at(&bare, &["rev-parse", "fresh"]), local);
+    }
+
+    /// Without a lease, a branch pushed under another name still force
+    /// pushes: `--force-if-includes` would read the reflog of a local
+    /// `topic` that does not exist and always refuse.
+    #[test]
+    fn a_bare_force_push_under_another_name_is_not_always_refused() {
+        let (repo, bare, _mate) = published();
+        repo.git(&["push", "-q", "origin", "feature:topic"]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.git(&["branch", "-q", "--set-upstream-to=origin/topic"]);
+        repo.git(&["config", "push.default", "upstream"]);
+        repo.write("f.txt", "2\n");
+        repo.git(&["commit", "-q", "-a", "--amend", "-m", "amended"]);
+        let local = repo.git(&["rev-parse", "HEAD"]);
+
+        // Even with the check turned on in config.
+        repo.git(&["config", "push.useForceIfIncludes", "true"]);
+        let r = force_push(&repo, None);
+        assert!(r.success, "{}", r.message);
+        assert_eq!(git_at(&bare, &["rev-parse", "topic"]), local);
+    }
+
+    /// The explicit lease still refuses once the destination moved past the
+    /// sha it was judged against.
+    #[test]
+    fn an_explicit_lease_refuses_a_moved_destination() {
+        let (repo, bare, mate) = published();
+        let judged = repo.git(&["rev-parse", "origin/feature"]);
+        std::fs::write(mate.join("m.txt"), "mate\n").unwrap();
+        git_at(&mate, &["add", "-A"]);
+        git_at(&mate, &["commit", "-q", "-m", "mate"]);
+        git_at(&mate, &["push", "-q", "origin", "feature"]);
+        let theirs = git_at(&bare, &["rev-parse", "feature"]);
+        repo.write("f.txt", "2\n");
+        repo.git(&["commit", "-q", "-a", "--amend", "-m", "amended"]);
+
+        let r = force_push(&repo, Some(("feature", &judged)));
+        assert!(!r.success, "{}", r.message);
+        assert_eq!(git_at(&bare, &["rev-parse", "feature"]), theirs);
+    }
+
+    /// Custom and single-branch fetch refspecs: the tracking ref is mapped
+    /// back to the branch, so the lease and the rename check stay right.
+    #[test]
+    fn push_destination_reads_custom_and_single_branch_refspecs() {
+        let repo = TempRepo::new();
+        repo.add_bare_origin();
+        repo.git(&[
+            "config",
+            "--replace-all",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/heads/*",
+        ]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.git(&["branch", "-q", "--set-upstream-to=origin/heads/main"]);
+        repo.git(&["config", "push.default", "upstream"]);
+        let cwd = repo.path.to_str().unwrap();
+        assert_eq!(
+            push_destination(cwd, "main"),
+            PushDest::Branch("main".to_string())
+        );
+
+        repo.git(&[
+            "config",
+            "--replace-all",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ]);
+        repo.git(&["fetch", "-q", "origin"]);
+        repo.git(&["branch", "-q", "--set-upstream-to=origin/main"]);
+        assert_eq!(
+            push_destination(cwd, "main"),
+            PushDest::Branch("main".to_string())
+        );
+    }
+
+    #[test]
+    fn remote_branch_of_reads_refspecs_back() {
+        let glob = "+refs/heads/*:refs/remotes/origin/*";
+        assert_eq!(
+            remote_branch_of(glob, "refs/remotes/origin/feat/x").as_deref(),
+            Some("feat/x")
+        );
+        assert_eq!(remote_branch_of(glob, "refs/remotes/fork/feat"), None);
+        let custom = "+refs/heads/*:refs/remotes/origin/heads/*";
+        assert_eq!(
+            remote_branch_of(custom, "refs/remotes/origin/heads/main").as_deref(),
+            Some("main")
+        );
+        let single =
+            "+refs/heads/main:refs/remotes/origin/main\n+refs/heads/dev:refs/remotes/origin/dev";
+        assert_eq!(
+            remote_branch_of(single, "refs/remotes/origin/dev").as_deref(),
+            Some("dev")
+        );
+        assert_eq!(remote_branch_of(single, "refs/remotes/origin/other"), None);
+        // Not a branch, a negative refspec, or nothing configured: unmapped.
+        assert_eq!(
+            remote_branch_of(
+                "+refs/tags/*:refs/remotes/origin/*",
+                "refs/remotes/origin/v1"
+            ),
+            None
+        );
+        assert_eq!(
+            remote_branch_of("^refs/heads/x", "refs/remotes/origin/x"),
+            None
+        );
+        // Excluded by a negative refspec: a stale tracking ref, not a tip.
+        let neg = "+refs/heads/*:refs/remotes/origin/*\n^refs/heads/wip\n^refs/heads/tmp-*";
+        assert_eq!(remote_branch_of(neg, "refs/remotes/origin/wip"), None);
+        assert_eq!(remote_branch_of(neg, "refs/remotes/origin/tmp-1"), None);
+        assert_eq!(
+            remote_branch_of(neg, "refs/remotes/origin/main").as_deref(),
+            Some("main")
+        );
+        assert_eq!(remote_branch_of("", "refs/remotes/origin/main"), None);
+    }
+
+    /// A tag named like the branch makes `symbolic-ref --short` print
+    /// `heads/<b>`; the branch name must come out plain.
+    #[test]
+    fn head_branch_is_plain_when_a_tag_shares_the_name() {
+        let repo = TempRepo::new();
+        repo.git(&["tag", "main"]);
+        assert_eq!(
+            head_branch(repo.path.to_str().unwrap()).as_deref(),
+            Some("main")
+        );
+    }
+
+    #[test]
+    fn push_destination_ignores_a_longer_branch_sharing_the_prefix() {
+        let repo = TempRepo::new();
+        repo.add_bare_origin();
+        repo.git(&["branch", "-q", "feat/x"]);
+        repo.git(&["config", "branch.feat/x.remote", "origin"]);
+        repo.git(&["config", "branch.feat/x.merge", "refs/heads/other"]);
+        repo.git(&["config", "push.default", "upstream"]);
+        assert_eq!(
+            push_destination(repo.path.to_str().unwrap(), "feat"),
+            PushDest::None
+        );
+        assert_eq!(
+            push_destination(repo.path.to_str().unwrap(), "feat/x"),
+            PushDest::Branch("other".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod push_branch_tests {
+    use super::*;
+    use crate::worktree::test_support::{git_at, TempRepo};
+
+    /// `step-2` published with `-u`, then amended while `main` is checked out.
+    /// Returns (repo, bare, old origin/step-2 sha, local step-2 sha).
+    fn amended_step2() -> (TempRepo, std::path::PathBuf, String, String) {
+        let repo = TempRepo::new();
+        let bare = repo.add_bare_origin();
+        repo.git(&["checkout", "-q", "-b", "step-2"]);
+        repo.commit("b.txt", "1", "step 2");
+        repo.git(&["push", "-q", "-u", "origin", "step-2"]);
+        let old = git_at(&bare, &["rev-parse", "step-2"]);
+        repo.write("b.txt", "2");
+        repo.git(&["commit", "-q", "-a", "--amend", "-m", "step 2 amended"]);
+        let local = repo.git(&["rev-parse", "step-2"]);
+        repo.git(&["checkout", "-q", "main"]);
+        (repo, bare, old, local)
+    }
+
+    fn push(repo: &TempRepo, branch: &str, lease: &str) -> Result<GitPushPullResult, String> {
+        tauri::async_runtime::block_on(git_push_branch(
+            repo.path.to_str().unwrap().to_string(),
+            branch.to_string(),
+            lease.to_string(),
+        ))
+    }
+
+    #[test]
+    fn push_branch_force_pushes_a_non_checked_out_branch_with_its_lease() {
+        let (repo, bare, old, local) = amended_step2();
+        let r = push(&repo, "step-2", &old).unwrap();
+        assert!(r.success, "{}", r.message);
+        assert_eq!(git_at(&bare, &["rev-parse", "step-2"]), local);
+    }
+
+    #[test]
+    fn push_branch_refuses_a_stale_lease() {
+        let (repo, bare, old, _local) = amended_step2();
+        let r = push(&repo, "step-2", &"0".repeat(40)).unwrap();
+        assert!(!r.success);
+        assert_eq!(git_at(&bare, &["rev-parse", "step-2"]), old);
+    }
+
+    #[test]
+    fn push_branch_without_upstream_errors() {
+        let repo = TempRepo::new();
+        repo.add_bare_origin();
+        repo.git(&["branch", "step-3"]);
+        let err = push(&repo, "step-3", &"0".repeat(40)).err().unwrap();
+        assert_eq!(err, "step-3 has no upstream");
+    }
+
+    #[test]
+    fn push_branch_refuses_a_dash_name() {
+        let repo = TempRepo::new();
+        let err = push(&repo, "-f", &"0".repeat(40)).err().unwrap();
+        assert_eq!(err, "invalid branch name: -f");
+    }
+
+    #[test]
+    fn push_branch_refuses_a_merge_ref_outside_refs_heads() {
+        let repo = TempRepo::new();
+        repo.add_bare_origin();
+        repo.git(&["branch", "step-4"]);
+        repo.git(&["config", "branch.step-4.remote", "origin"]);
+        repo.git(&["config", "branch.step-4.merge", "refs/tags/x"]);
+        let err = push(&repo, "step-4", &"0".repeat(40)).err().unwrap();
+        assert_eq!(err, "step-4 has no upstream branch under refs/heads/");
+    }
+
+    #[test]
+    fn push_branch_refuses_a_remote_starting_with_a_dash() {
+        let repo = TempRepo::new();
+        repo.git(&["branch", "step-5"]);
+        repo.git(&["config", "branch.step-5.remote", "--upload-pack=x"]);
+        repo.git(&["config", "branch.step-5.merge", "refs/heads/step-5"]);
+        let err = push(&repo, "step-5", &"0".repeat(40)).err().unwrap();
+        assert_eq!(err, "invalid remote: --upload-pack=x");
+    }
+
+    /// C-1: `git switch -c step-2 origin/main` makes step-2 track main. A
+    /// layer pushed to its upstream would land on the remote main.
+    #[test]
+    fn push_branch_refuses_an_upstream_with_another_name() {
+        let repo = TempRepo::new();
+        let bare = repo.add_bare_origin();
+        let remote_main = git_at(&bare, &["rev-parse", "main"]);
+        repo.git(&["switch", "-q", "-c", "step-2", "origin/main"]);
+        repo.commit("b.txt", "2", "step 2");
+        repo.git(&["checkout", "-q", "main"]);
+        let err = push(&repo, "step-2", &remote_main).err().unwrap();
+        assert_eq!(
+            err,
+            "step-2 tracks origin/main, not origin/step-2: push it yourself"
+        );
+        assert_eq!(git_at(&bare, &["rev-parse", "main"]), remote_main);
+    }
+
+    /// C-1: `--track step-1` gives step-2 the remote "." — a push would
+    /// overwrite the local step-1.
+    #[test]
+    fn push_branch_refuses_a_local_upstream() {
+        let repo = TempRepo::new();
+        repo.git(&["branch", "step-1"]);
+        repo.git(&["switch", "-q", "-c", "step-2", "--track", "step-1"]);
+        repo.commit("b.txt", "2", "step 2");
+        repo.git(&["checkout", "-q", "main"]);
+        let step1 = repo.git(&["rev-parse", "step-1"]);
+        let err = push(&repo, "step-2", &step1).err().unwrap();
+        assert_eq!(
+            err,
+            "step-2 tracks a local branch, not a remote: push it yourself"
+        );
+        assert_eq!(repo.git(&["rev-parse", "step-1"]), step1);
+    }
+
+    #[test]
+    fn push_branch_with_half_an_upstream_errors() {
+        let repo = TempRepo::new();
+        repo.add_bare_origin();
+        repo.git(&["branch", "only-remote"]);
+        repo.git(&["config", "branch.only-remote.remote", "origin"]);
+        let err = push(&repo, "only-remote", &"0".repeat(40)).err().unwrap();
+        assert_eq!(err, "only-remote has no upstream");
+        repo.git(&["branch", "only-merge"]);
+        repo.git(&["config", "branch.only-merge.merge", "refs/heads/only-merge"]);
+        let err = push(&repo, "only-merge", &"0".repeat(40)).err().unwrap();
+        assert_eq!(err, "only-merge has no upstream");
     }
 }

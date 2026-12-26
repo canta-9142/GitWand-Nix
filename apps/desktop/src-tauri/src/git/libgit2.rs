@@ -237,7 +237,8 @@ pub(crate) fn libgit2_diff_patch(cwd: &str, path: &str, staged: bool) -> Result<
     }
 
     let mut opts = git2::DiffOptions::new();
-    opts.pathspec(path);
+    // `path` is a name, not a pattern: `[id].tsx` is not `i.tsx`.
+    opts.pathspec(path).disable_pathspec_match(true);
     opts.include_untracked(false);
     // Honour the user's diff configuration, or bail so `git_diff` falls back
     // to the CLI. Hardcoding libgit2's defaults here made the displayed diff
@@ -319,6 +320,10 @@ pub(crate) fn libgit2_blame(
     // drops uncommitted lines entirely. `blame_buffer` re-diffs against the
     // buffer and marks changed lines with the zero OID, matching what
     // `git blame --porcelain` reports as "Not Committed Yet".
+    //
+    // Never read a hunk's `final_signature()` / `orig_signature()` here:
+    // on a buffer blame they can be built from null pointers (RUSTSEC-2026-0184,
+    // ignored in deny.toml only because nothing reads them).
     let blame = committed_blame
         .blame_buffer(content.as_bytes())
         .map_err(|e| format!("git2 blame_buffer: {e}"))?;
@@ -417,6 +422,25 @@ fn unix_to_ymdhms(t: i64) -> (i32, u32, u32, u32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = if m <= 2 { y + 1 } else { y };
     (y as i32, m, d, h, mi, s)
+}
+
+/// Every ref with what it points at, sorted, read in process (no `git`
+/// spawn). Comparing two of these tells whether a fetch moved anything.
+/// `None` when the repository cannot be read.
+pub(crate) fn ref_fingerprint(path: &str) -> Option<Vec<(String, String)>> {
+    let repo = git2::Repository::open(path).ok()?;
+    let mut refs: Vec<(String, String)> = Vec::new();
+    for r in repo.references().ok()? {
+        let r = r.ok()?;
+        let name = r.name()?.to_string();
+        let target = match r.target() {
+            Some(oid) => oid.to_string(),
+            None => r.symbolic_target().unwrap_or_default().to_string(),
+        };
+        refs.push((name, target));
+    }
+    refs.sort();
+    Some(refs)
 }
 
 #[cfg(test)]
