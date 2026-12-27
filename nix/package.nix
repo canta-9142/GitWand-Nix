@@ -16,7 +16,7 @@ let
     hash = "sha256-txedT6xA5uGxETHnYKnBot9zovW3ai4wSZcaNGPoK6s=";
   };
 
-  appimageContents = appimageTools.extractType2 {
+  appimageContents = appimageTools.extract {
     inherit pname version src;
   };
 in
