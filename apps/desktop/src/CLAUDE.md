@@ -7,13 +7,17 @@
 ```
 src/
 ├── components/         # 30+ composants Vue (MergeEditor, DiffViewer, PrDetailView, etc.)
-├── composables/        # 31 composables (useGitWand, useMergePreview, useAIProvider, etc.)
+├── composables/        # 157 composables, compte à jour dans docs/v4/app-map.md (useGitWand, useMergePreview, useAIProvider, etc.)
 ├── utils/              # Utilitaires (backend.ts, diffMode, highlight, patchBuilder, dagLayout…)
-├── locales/            # i18n (en.ts, fr.ts, es.ts, pt-br.ts, zh-cn.ts)
+├── locales/            # i18n (en.ts, fr.ts, es.ts, pt-BR.ts, zh-CN.ts, explain/, workspace/)
 ├── assets/             # Images, styles globaux
 ├── App.vue             # Composant racine
 └── main.ts             # Entry point
 ```
+
+## UI — Un seul système de boutons
+
+Un bouton prend `.btn` et un niveau (`assets/main.css` ; `ws-btn--*` dans `workspace/`), ou `.bm-btn` dans le pied d'un `BaseModal`. Pas de nouvelle classe locale (`.xxx-btn`), pas de règle sur `.btn` ou `.bm-btn` ailleurs que là où ils sont définis : `buttonSystem.test.ts` les refuse. L'existant est dans `buttonSystem.allow.json`, qui ne fait que raccourcir.
 
 ## UI — Forme des boutons
 
@@ -28,9 +32,9 @@ Séparation stricte :
 
 Pas de Pinia/Vuex. Les stores sont des composables avec `ref`/`reactive` au niveau module.
 
-## Règle `<script setup>`
+## Règles communes
 
-Tout nouveau composant DOIT utiliser la Composition API avec `<script setup>`. L'Options API est interdite pour les nouveaux composants.
+`<script setup>`, synchronisation des settings, i18n et lecture des diffs : voir `AGENTS.md`.
 
 ## IPC Bridge — utils/backend.ts
 
@@ -61,28 +65,6 @@ const { safeHtml } = useSafeHtml(rawMarkdown)
 // <div v-html="rawMarkdown" />
 ```
 
-## Settings — Synchronisation des interfaces
-
-L'application a **deux interfaces Settings qui doivent rester synchronisées** :
-
-1. `useSettings.ts` — interface `AppSettings` (source de vérité persistence)
-2. `SettingsPanel.vue` — interface `Settings` (type local du composant)
-
-Quand on ajoute un nouveau champ de settings, il DOIT être ajouté dans les **deux** fichiers. Oublier l'un des deux provoque un bug silencieux.
-
-## i18n
-
-5 langues supportées : EN (défaut), FR, ES, PT-BR, ZH-CN.
-
-- Toute string user-visible doit avoir une clé dans **tous** les fichiers `src/locales/`
-- Ne jamais hardcoder du texte directement dans les templates
-- Utiliser le composable `useI18n.ts` :
-
-```typescript
-const { t } = useI18n()
-// <span>{{ t('key') }}</span>
-```
-
 ## Highlight.js et Tree-sitter
 
 - Syntax highlighting via `highlight.js` (30+ langages) — `utils/highlight.ts` + `utils/diffHighlight.ts`
@@ -107,17 +89,3 @@ const { t } = useI18n()
 - Environnement : `node` par défaut (voir `vite.config.ts`) ; les fichiers qui touchent réellement le DOM (`document.`/`window.`/`HTMLElement`/`createElement`/`matchMedia`/`getComputedStyle`, ou un import transitif qui le fait) ajoutent `// @vitest-environment jsdom` en tête de fichier
 - Les composables ont leurs tests dans `composables/__tests__/`
 - Préférer les tests de composables aux tests de composants avec mocks lourds
-
-## Diff — gotcha critique
-
-Dans tout code qui parse des diffs git :
-
-```typescript
-// ✅ Correct — détecte les lignes de contexte
-if (line.startsWith(' ')) { /* context line */ }
-
-// ❌ Bug subtil — les chaînes vides passent ce test
-if (!line.startsWith('\\')) { /* FAUX context line */ }
-```
-
-Les chaînes vides (`''`) ne commencent pas par `\\`, donc `!startsWith('\\')` les classe à tort comme lignes de contexte. Toujours utiliser `startsWith(' ')`.

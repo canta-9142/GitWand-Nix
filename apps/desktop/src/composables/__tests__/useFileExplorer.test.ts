@@ -27,6 +27,23 @@ describe("useFileExplorer", () => {
     explorer.disposeRepo(REPO_B);
   });
 
+  it("hasTabs reads without creating an entry; unsavedCount counts dirty tabs of every repo", async () => {
+    const explorer = useFileExplorer();
+    expect(explorer.hasTabs("/repo/never")).toBe(false);
+    // Reading did not create an entry (tabsFor would).
+    expect(explorer.hasTabs("/repo/never")).toBe(false);
+    const before = explorer.unsavedCount();
+    await explorer.openTab(REPO_A, REPO_A, "a.ts", true);
+    await explorer.openTab(REPO_B, REPO_B, "b.ts", true);
+    expect(explorer.hasTabs(REPO_A)).toBe(true);
+    expect(explorer.unsavedCount()).toBe(before);
+    explorer.updateContent(REPO_A, explorer.tabsFor(REPO_A)[0].id, "edited");
+    explorer.updateContent(REPO_B, explorer.tabsFor(REPO_B)[0].id, "edited");
+    expect(explorer.unsavedCount()).toBe(before + 2);
+    explorer.disposeRepo(REPO_A);
+    expect(explorer.hasTabs(REPO_A)).toBe(false);
+  });
+
   it("keeps separate tab lists per repo", async () => {
     const explorer = useFileExplorer();
     await explorer.openTab(REPO_A, REPO_A, "a.ts", true);
@@ -89,6 +106,21 @@ describe("useFileExplorer", () => {
     expect(explorer.isDirty(tab)).toBe(false);
   });
 
+  it("saveTab keeps keystrokes typed during the write dirty (the disk lacks them)", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO_A, REPO_A, "a.ts", true);
+    explorer.updateContent(REPO_A, tab.id, "saved text");
+    let finish!: () => void;
+    vi.mocked(writeFile).mockImplementationOnce(() => new Promise<void>((r) => { finish = r; }));
+    const saving = explorer.saveTab(REPO_A, REPO_A, tab.id);
+    explorer.updateContent(REPO_A, tab.id, "saved text plus typed during the write");
+    finish();
+    await saving;
+    expect(writeFile).toHaveBeenCalledWith(REPO_A, "a.ts", "saved text");
+    expect(tab.originalContent).toBe("saved text");
+    expect(explorer.isDirty(tab)).toBe(true);
+  });
+
   it("marks a tab as loading until readFile resolves", async () => {
     let resolveRead!: (value: string) => void;
     (readFile as any).mockImplementationOnce(
@@ -130,6 +162,121 @@ describe("useFileExplorer", () => {
 
     expect(explorer.tabsFor(REPO_A).map((t) => t.path)).toEqual(["a.ts"]);
     expect(explorer.activeTabId(REPO_A)).toBe(tabA.id);
+  });
+});
+
+describe("useFileExplorer.reloadTab (v3.11.2)", () => {
+  const REPO = "/repo/reload";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useFileExplorer().disposeRepo(REPO);
+  });
+
+  it("re-reads a clean tab from disk", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO, REPO, "a.ts", true);
+    vi.mocked(readFile).mockResolvedValueOnce("changed on disk");
+    expect(await explorer.reloadTab(REPO, REPO, tab.id)).toBe(true);
+    expect(tab.content).toBe("changed on disk");
+    expect(explorer.isDirty(tab)).toBe(false);
+  });
+
+  it("reports no change when the disk matches the buffer", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO, REPO, "a.ts", true);
+    expect(await explorer.reloadTab(REPO, REPO, tab.id)).toBe(false);
+    expect(tab.content).toBe("content of a.ts");
+  });
+
+  it("never touches a dirty tab", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO, REPO, "a.ts", true);
+    explorer.updateContent(REPO, tab.id, "my edit");
+    vi.mocked(readFile).mockClear();
+    expect(await explorer.reloadTab(REPO, REPO, tab.id)).toBe(false);
+    expect(readFile).not.toHaveBeenCalled();
+    expect(tab.content).toBe("my edit");
+  });
+
+  it("hands the declined read's content to onDirty when the user typed during it", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO, REPO, "a.ts", true);
+    let land!: (v: string) => void;
+    vi.mocked(readFile).mockImplementationOnce(() => new Promise<string>((r) => { land = r; }));
+    const seen: string[] = [];
+    const pending = explorer.reloadTab(REPO, REPO, tab.id, { onDirty: (disk) => seen.push(disk) });
+    explorer.updateContent(REPO, tab.id, "typed meanwhile");
+    land("agent wrote this");
+    expect(await pending).toBe(false);
+    expect(seen).toEqual(["agent wrote this"]);
+    expect(tab.content).toBe("typed meanwhile");
+  });
+
+  it("drops a read that lands after the user typed", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO, REPO, "a.ts", true);
+    let land!: (v: string) => void;
+    vi.mocked(readFile).mockImplementationOnce(() => new Promise<string>((r) => { land = r; }));
+    const pending = explorer.reloadTab(REPO, REPO, tab.id);
+    explorer.updateContent(REPO, tab.id, "typed meanwhile");
+    land("disk");
+    expect(await pending).toBe(false);
+    expect(tab.content).toBe("typed meanwhile");
+    expect(tab.originalContent).toBe("content of a.ts");
+  });
+
+  it("leaves a binary tab alone unless asked to retry it, then turns it into text", async () => {
+    const explorer = useFileExplorer();
+    vi.mocked(readFile).mockRejectedValueOnce(new Error("no such file"));
+    const tab = await explorer.openTab(REPO, REPO, "gone.ts", true);
+    expect(tab.binary).toBe(true);
+    vi.mocked(readFile).mockClear();
+    expect(await explorer.reloadTab(REPO, REPO, tab.id)).toBe(false);
+    expect(readFile).not.toHaveBeenCalled();
+    // Still unreadable: it stays binary.
+    vi.mocked(readFile).mockRejectedValueOnce(new Error("not UTF-8"));
+    expect(await explorer.reloadTab(REPO, REPO, tab.id, { retryBinary: true })).toBe(false);
+    expect(tab.binary).toBe(true);
+    // Back on disk, even empty: a text tab.
+    vi.mocked(readFile).mockResolvedValueOnce("");
+    expect(await explorer.reloadTab(REPO, REPO, tab.id, { retryBinary: true })).toBe(true);
+    expect(tab.binary).toBe(false);
+    expect(tab.content).toBe("");
+    expect(explorer.isDirty(tab)).toBe(false);
+  });
+
+  it("keeps the buffer when the read fails", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO, REPO, "a.ts", true);
+    vi.mocked(readFile).mockRejectedValueOnce(new Error("gone"));
+    expect(await explorer.reloadTab(REPO, REPO, tab.id)).toBe(false);
+    expect(tab.content).toBe("content of a.ts");
+    expect(tab.binary).toBe(false);
+  });
+
+  it("ignores a read that lands after the tab was closed", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO, REPO, "a.ts", true);
+    let land!: (v: string) => void;
+    vi.mocked(readFile).mockImplementationOnce(() => new Promise<string>((r) => { land = r; }));
+    const pending = explorer.reloadTab(REPO, REPO, tab.id);
+    explorer.closeTab(REPO, tab.id);
+    land("disk");
+    expect(await pending).toBe(false);
+    expect(explorer.tabsFor(REPO)).toEqual([]);
+  });
+
+  it("ignores a read that lands after the repo was disposed", async () => {
+    const explorer = useFileExplorer();
+    const tab = await explorer.openTab(REPO, REPO, "a.ts", true);
+    let land!: (v: string) => void;
+    vi.mocked(readFile).mockImplementationOnce(() => new Promise<string>((r) => { land = r; }));
+    const pending = explorer.reloadTab(REPO, REPO, tab.id);
+    explorer.disposeRepo(REPO);
+    land("disk");
+    expect(await pending).toBe(false);
+    expect(tab.content).toBe("content of a.ts");
   });
 });
 

@@ -23,7 +23,8 @@
 //! frontend's 30s IPC timeout) so a hung subprocess is killed rather than
 //! orphaned (#149).
 
-use crate::git::{hidden_cmd, output_with_timeout};
+use crate::git::{hidden_cmd, output_with_timeout, output_with_timeout_input};
+use crate::repo_registry::RepoDir;
 use crate::types::*;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -170,6 +171,7 @@ fn gl_mr_to_pr(mr: &serde_json::Value) -> PullRequest {
         checks_rollup: String::new(),
         comment_count: ji(mr, "user_notes_count"),
         auto_merge: gl_auto_merge_state_from_list(mr),
+        cross_repo: false,
     }
 }
 
@@ -251,18 +253,14 @@ fn gl_mr_to_detail(mr: &serde_json::Value) -> PullRequestDetail {
         labels: jlabels(mr, "labels"),
         reviewers: jusernames(mr, "reviewers"),
         mergeable,
+        merge_state_status: String::new(),
         checks_status: String::new(),
         // GitLab's single-MR endpoint carries `user.can_merge` for the caller.
         can_merge: mr
             .get("user")
             .and_then(|u| u.get("can_merge"))
             .and_then(|b| b.as_bool()),
-        head_sha: mr
-            .get("diff_refs")
-            .and_then(|d| d.get("head_sha"))
-            .and_then(|s| s.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| js(mr, "sha")),
+        head_sha: gl_mr_head_sha(mr),
         auto_merge: gl_auto_merge_state(mr),
         // GitLab has no repository-level auto-merge gate (unlike GitHub's
         // "Allow auto-merge" repo setting): any MR can request it, subject
@@ -276,26 +274,6 @@ fn gl_mr_to_detail(mr: &serde_json::Value) -> PullRequestDetail {
 }
 
 // ─── Tauri commands ────────────────────────────────────────────────────────────
-
-/// Detect if `glab` CLI is installed and accessible.
-///
-/// Short timeout (`GLAB_API_TIMEOUT`, 5s): this is a `--version` probe on the
-/// repo-open path, and a 20s hang here would stall forge detection for every
-/// panel.
-fn detect_glab_inner(cwd: String) -> bool {
-    let mut cmd = hidden_cmd("glab");
-    cmd.arg("--version").current_dir(&cwd);
-    output_with_timeout(cmd, GLAB_API_TIMEOUT)
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-#[tauri::command]
-pub(crate) async fn detect_glab(cwd: String) -> bool {
-    tauri::async_runtime::spawn_blocking(move || detect_glab_inner(cwd))
-        .await
-        .unwrap_or(false)
-}
 
 /// `--per-page` value for a `limit`/`offset` window, clamped to GitLab's
 /// 100-per-page ceiling (#161) — see `gl_mr_list_per_page_tests` above for
@@ -311,7 +289,7 @@ fn gl_mr_list_per_page(limit: Option<i64>, offset: Option<i64>) -> i64 {
 /// `state` accepts "opened" (default), "closed", "merged", "all".
 /// Pagination: naïve slice — glab doesn't support cursor pagination via CLI.
 fn gl_list_mrs_inner(
-    cwd: String,
+    cwd: &str,
     state: String,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -322,7 +300,7 @@ fn gl_list_mrs_inner(
 
     let mut cmd = hidden_cmd("glab");
     cmd.args(["mr", "list", flag, "--per-page", &total, "--output", "json"])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output = output_with_timeout(cmd, GLAB_TIMEOUT)
         .map_err(|e| format!("Failed to run glab mr list (is glab installed?): {}", e))?;
 
@@ -378,11 +356,11 @@ fn gl_list_mrs_inner(
         .map(|mr| {
             let rollup = match embedded.get(&mr.number) {
                 Some(s) => gl_status_to_rollup(s),
-                None if Instant::now() < enrich_deadline => gl_pipeline_rollup(&cwd, mr.number),
+                None if Instant::now() < enrich_deadline => gl_pipeline_rollup(cwd, mr.number),
                 None => String::new(),
             };
             let (additions, deletions) = if Instant::now() < enrich_deadline {
-                gl_mr_diff_stats(&cwd, mr.number)
+                gl_mr_diff_stats(cwd, mr.number)
             } else {
                 (0, 0)
             };
@@ -404,14 +382,16 @@ fn gl_list_mrs_inner(
 
 #[tauri::command]
 pub(crate) async fn gl_list_mrs(
-    cwd: String,
+    cwd: RepoDir,
     state: String,
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<Vec<PullRequest>, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_list_mrs_inner(cwd, state, limit, offset))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        gl_list_mrs_inner(cwd.as_str(), state, limit, offset)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Map our canonical state to the GitLab REST `state` query value used by
@@ -461,13 +441,13 @@ fn gl_parse_x_total(output: &str) -> Option<i64> {
 /// capped every repo with over 100 open MRs at exactly 100).
 ///
 /// Returns 0 on non-fatal errors so the Launchpad badge can still render.
-fn gl_mr_count_inner(cwd: String, state: String) -> Result<i64, String> {
+fn gl_mr_count_inner(cwd: &str, state: String) -> Result<i64, String> {
     let endpoint = format!(
         "projects/:fullpath/merge_requests?state={}&per_page=1",
         gl_state_query(&state)
     );
     let mut cmd = hidden_cmd("glab");
-    cmd.args(["api", "--include", &endpoint]).current_dir(&cwd);
+    cmd.args(["api", "--include", &endpoint]).current_dir(cwd);
     if let Ok(output) = output_with_timeout(cmd, GLAB_TIMEOUT) {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -481,7 +461,7 @@ fn gl_mr_count_inner(cwd: String, state: String) -> Result<i64, String> {
     let flag = gl_state_flag(&state);
     let mut cmd = hidden_cmd("glab");
     cmd.args(["mr", "list", flag, "--per-page", "100", "--output", "json"])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output = match output_with_timeout(cmd, GLAB_TIMEOUT) {
         Ok(o) => o,
         Err(_) => return Ok(0),
@@ -498,17 +478,17 @@ fn gl_mr_count_inner(cwd: String, state: String) -> Result<i64, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_mr_count(cwd: String, state: String) -> Result<i64, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_count_inner(cwd, state))
+pub(crate) async fn gl_mr_count(cwd: RepoDir, state: String) -> Result<i64, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_mr_count_inner(cwd.as_str(), state))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Get detailed MR info using `glab mr view`.
-fn gl_get_mr_inner(cwd: String, iid: i64) -> Result<PullRequestDetail, String> {
+fn gl_get_mr_inner(cwd: &str, iid: i64) -> Result<PullRequestDetail, String> {
     let mut cmd = hidden_cmd("glab");
     cmd.args(["mr", "view", &iid.to_string(), "--output", "json"])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab mr view: {}", e))?;
 
@@ -532,14 +512,14 @@ fn gl_get_mr_inner(cwd: String, iid: i64) -> Result<PullRequestDetail, String> {
         .map(|p| js(p, "status"))
         .unwrap_or_default();
     detail.checks_status = if embedded.is_empty() {
-        gl_pipeline_rollup(&cwd, iid)
+        gl_pipeline_rollup(cwd, iid)
     } else {
         gl_status_to_rollup(&embedded)
     };
     // GitLab's MR resource carries no line-level stats (#161 — `diff_stats`
     // read by `gl_mr_to_detail` never exists on a real GitLab payload, so it
     // always fell through to 0/0). One extra call, only on the detail path.
-    let (additions, deletions) = gl_mr_diff_stats(&cwd, iid);
+    let (additions, deletions) = gl_mr_diff_stats(cwd, iid);
     detail.additions = additions;
     detail.deletions = deletions;
     Ok(detail)
@@ -554,14 +534,20 @@ fn gl_diff_stats_from_files(files: &[serde_json::Value]) -> (i64, i64) {
     let mut deletions = 0i64;
     for f in files {
         let diff = f.get("diff").and_then(|d| d.as_str()).unwrap_or("");
+        // Count only inside hunk bodies, bounded by their `@@` counts: a
+        // removed `-- x` line is `--- x` there, and must not be mistaken for
+        // a file header (nor a header outside a hunk for a change).
+        let mut body = crate::git::HunkBody::default();
         for line in diff.lines() {
-            if line.starts_with("+++") || line.starts_with("---") {
-                continue;
-            }
-            if line.starts_with('+') {
-                additions += 1;
-            } else if line.starts_with('-') {
-                deletions += 1;
+            match body.classify(line) {
+                Some(crate::git::HunkLineKind::Add) => additions += 1,
+                Some(crate::git::HunkLineKind::Delete) => deletions += 1,
+                Some(crate::git::HunkLineKind::Context) => {}
+                None => {
+                    if line.starts_with("@@") {
+                        body = crate::git::HunkBody::from_header(line);
+                    }
+                }
             }
         }
     }
@@ -593,8 +579,8 @@ fn gl_mr_diff_stats(cwd: &str, iid: i64) -> (i64, i64) {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_get_mr(cwd: String, iid: i64) -> Result<PullRequestDetail, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_get_mr_inner(cwd, iid))
+pub(crate) async fn gl_get_mr(cwd: RepoDir, iid: i64) -> Result<PullRequestDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_get_mr_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -603,10 +589,10 @@ pub(crate) async fn gl_get_mr(cwd: String, iid: i64) -> Result<PullRequestDetail
 /// required to correctly anchor inline discussion comments (old/new-side
 /// positioning) via the Discussions API. Same `glab mr view --output json`
 /// fetch pattern as `gl_mr_to_detail`.
-fn gl_mr_diff_refs_inner(cwd: String, iid: i64) -> Result<MrDiffRefs, String> {
+fn gl_mr_diff_refs_inner(cwd: &str, iid: i64) -> Result<MrDiffRefs, String> {
     let mut cmd = hidden_cmd("glab");
     cmd.args(["mr", "view", &iid.to_string(), "--output", "json"])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab mr view: {}", e))?;
     if !output.status.success() {
@@ -641,8 +627,8 @@ fn gl_mr_diff_refs_inner(cwd: String, iid: i64) -> Result<MrDiffRefs, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_mr_diff_refs(cwd: String, iid: i64) -> Result<MrDiffRefs, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_diff_refs_inner(cwd, iid))
+pub(crate) async fn gl_mr_diff_refs(cwd: RepoDir, iid: i64) -> Result<MrDiffRefs, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_mr_diff_refs_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -665,9 +651,9 @@ fn gl_mr_diff_args(iid: i64) -> Vec<String> {
 }
 
 /// Get the unified diff of a MR using `glab mr diff`.
-fn gl_mr_diff_inner(cwd: String, iid: i64) -> Result<String, String> {
+fn gl_mr_diff_inner(cwd: &str, iid: i64) -> Result<String, String> {
     let mut cmd = hidden_cmd("glab");
-    cmd.args(gl_mr_diff_args(iid)).current_dir(&cwd);
+    cmd.args(gl_mr_diff_args(iid)).current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab mr diff: {}", e))?;
 
@@ -682,8 +668,8 @@ fn gl_mr_diff_inner(cwd: String, iid: i64) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_mr_diff(cwd: String, iid: i64) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_diff_inner(cwd, iid))
+pub(crate) async fn gl_mr_diff(cwd: RepoDir, iid: i64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_mr_diff_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -691,31 +677,93 @@ pub(crate) async fn gl_mr_diff(cwd: String, iid: i64) -> Result<String, String> 
 /// Get CI pipeline status for a MR using `glab api`.
 ///
 /// Returns the most-recent pipeline as a single-entry list (GitLab only has
-/// one "active" pipeline per MR at a time). Each job maps to a CICheck entry.
-fn gl_mr_pipelines_inner(cwd: String, iid: i64) -> Result<Vec<CICheck>, String> {
+/// one "active" pipeline per MR at a time); see `gl_pipeline_checks`.
+fn gl_mr_pipelines_inner(cwd: &str, iid: i64) -> Result<Vec<CICheck>, String> {
     let endpoint = format!("projects/:fullpath/merge_requests/{}/pipelines", iid);
     let mut cmd = hidden_cmd("glab");
-    cmd.args(["api", &endpoint]).current_dir(&cwd);
+    cmd.args(["api", &endpoint]).current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab api pipelines: {}", e))?;
 
+    // An MR with no CI answers 200 with `[]`. A failure is reported as one, so
+    // the CI tab can keep a running list on screen instead of emptying it.
     if !output.status.success() {
-        return Ok(Vec::new()); // Non-fatal — no CI configured is common
+        let err = format!(
+            "glab api pipelines: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        // CI/CD disabled for the project, or not visible: no checks to show.
+        if gl_pipelines_unavailable(&err) {
+            return Ok(Vec::new());
+        }
+        return Err(err);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let pipelines: serde_json::Value =
-        serde_json::from_str(stdout.trim()).unwrap_or(serde_json::Value::Array(vec![]));
+        serde_json::from_str(stdout.trim()).map_err(|e| format!("glab api pipelines: {}", e))?;
+    let arr = pipelines
+        .as_array()
+        .ok_or_else(|| "glab api pipelines: not a list".to_string())?;
 
-    let arr = match pipelines.as_array() {
-        Some(a) => a,
-        None => return Ok(Vec::new()),
-    };
+    let mut checks = gl_pipeline_checks(arr);
+    // A merged-results or merge-train pipeline cannot name its head by its
+    // sha: ask the MR which pipeline is the head's. Best-effort: on any error
+    // the check names no commit, as before.
+    if let (Some(check), Some(p)) = (checks.first_mut(), arr.first()) {
+        if gl_is_merge_ref(p) {
+            if let Ok(mr) = gl_api_mr(cwd, iid) {
+                check.commit_sha = gl_merge_pipeline_commit(p, &mr);
+            }
+        }
+    }
+    Ok(checks)
+}
 
-    // Map each pipeline to a CICheck. `status` in GitLab:
-    // pending, running, success, failed, canceled, skipped, manual, scheduled.
-    Ok(arr
+/// The MR resource from the REST API (`head_pipeline`, `diff_refs`, …).
+fn gl_api_mr(cwd: &str, iid: i64) -> Result<serde_json::Value, String> {
+    let endpoint = format!("projects/:fullpath/merge_requests/{}", iid);
+    let mut cmd = hidden_cmd("glab");
+    cmd.args(["api", &endpoint]).current_dir(cwd);
+    let output =
+        output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab api mr: {}", e))?;
+    if !output.status.success() {
+        return Err(format!(
+            "glab api mr: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
+        .map_err(|e| format!("glab api mr: {}", e))
+}
+
+/// The MR's head commit: `diff_refs.head_sha`, else `sha`.
+fn gl_mr_head_sha(mr: &serde_json::Value) -> String {
+    mr.get("diff_refs")
+        .and_then(|d| d.get("head_sha"))
+        .and_then(|s| s.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| js(mr, "sha"))
+}
+
+/// True when glab's error is a 403 or 404 (CI/CD disabled for the project, or
+/// pipelines not visible to this user), as opposed to a failed request.
+fn gl_pipelines_unavailable(err: &str) -> bool {
+    ["(HTTP 403)", "(HTTP 404)", "403 Forbidden", "404 Not Found"]
         .iter()
+        .any(|m| err.contains(m))
+}
+
+/// The MR's most recent pipeline as a single check. GitLab lists an MR's
+/// pipelines newest first, and only the newest says where the MR stands (the
+/// list's rollup, `gl_pipeline_rollup`, reads the same one): older pipelines
+/// would show a stale failure, or keep the CI tab polling an old `created` one.
+///
+/// `status` in GitLab: created, waiting_for_resource, preparing, pending,
+/// running, success, failed, canceled, skipped, manual, scheduled.
+fn gl_pipeline_checks(arr: &[serde_json::Value]) -> Vec<CICheck> {
+    arr.iter()
+        .take(1)
         .map(|p| {
             let status = js(p, "status");
             let conclusion = match status.as_str() {
@@ -732,14 +780,51 @@ fn gl_mr_pipelines_inner(cwd: String, iid: i64) -> Result<Vec<CICheck>, String> 
                 state: status.clone(),
                 conclusion,
                 details_url: js(p, "web_url"),
+                commit_sha: gl_pipeline_head_sha(p),
             }
         })
-        .collect())
+        .collect()
+}
+
+/// The MR head a pipeline ran on: its `sha`, which until the new head's
+/// pipeline is created is still the previous commit's. "" for a merged-results
+/// pipeline (`refs/merge-requests/<iid>/merge`) or a merge train's
+/// (`.../train`): their `sha` is a temporary merge commit, never the head.
+fn gl_pipeline_head_sha(p: &serde_json::Value) -> String {
+    if gl_is_merge_ref(p) {
+        return String::new();
+    }
+    js(p, "sha")
+}
+
+/// A merged-results (`refs/merge-requests/<iid>/merge`) or merge-train
+/// (`.../train`) pipeline, which runs on a temporary merge commit.
+fn gl_is_merge_ref(p: &serde_json::Value) -> bool {
+    let r = js(p, "ref");
+    let mr_ref = r.strip_prefix("refs/merge-requests/").unwrap_or("");
+    mr_ref.ends_with("/merge") || mr_ref.ends_with("/train")
+}
+
+/// The commit a merged-results pipeline stands for. GitLab names the head's
+/// pipeline in the MR's `head_pipeline`: that one is reported as the MR's
+/// head. An older one keeps its own (merge) sha, which is never the head, so
+/// the CI tab reads it as another commit's.
+fn gl_merge_pipeline_commit(p: &serde_json::Value, mr: &serde_json::Value) -> String {
+    let head_pipeline = mr
+        .get("head_pipeline")
+        .filter(|h| !h.is_null())
+        .map(|h| ji(h, "id"))
+        .unwrap_or(0);
+    if head_pipeline != 0 && ji(p, "id") == head_pipeline {
+        gl_mr_head_sha(mr)
+    } else {
+        js(p, "sha")
+    }
 }
 
 #[tauri::command]
-pub(crate) async fn gl_mr_pipelines(cwd: String, iid: i64) -> Result<Vec<CICheck>, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_pipelines_inner(cwd, iid))
+pub(crate) async fn gl_mr_pipelines(cwd: RepoDir, iid: i64) -> Result<Vec<CICheck>, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_mr_pipelines_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -806,10 +891,10 @@ fn glab_api_json(cwd: &str, endpoint: &str) -> Option<serde_json::Value> {
 ///   4. Map Code Climate severity → failure / warning / notice
 ///
 /// Non-fatal everywhere: no pipeline / no report → `[]`.
-fn gl_mr_annotations_inner(cwd: String, iid: i64) -> Result<Vec<CIAnnotation>, String> {
+fn gl_mr_annotations_inner(cwd: &str, iid: i64) -> Result<Vec<CIAnnotation>, String> {
     // 1. Latest pipeline.
     let pipelines = match glab_api_json(
-        &cwd,
+        cwd,
         &format!("projects/:fullpath/merge_requests/{}/pipelines", iid),
     ) {
         Some(v) => v,
@@ -826,7 +911,7 @@ fn gl_mr_annotations_inner(cwd: String, iid: i64) -> Result<Vec<CIAnnotation>, S
 
     // 2. Jobs of that pipeline, keep those with a codequality report artifact.
     let jobs = match glab_api_json(
-        &cwd,
+        cwd,
         &format!(
             "projects/:fullpath/pipelines/{}/jobs?per_page=100",
             pipeline_id
@@ -853,7 +938,7 @@ fn gl_mr_annotations_inner(cwd: String, iid: i64) -> Result<Vec<CIAnnotation>, S
 
         // 3. Report file. Default filename produced by `artifacts:reports:codequality`.
         let report = match glab_api_json(
-            &cwd,
+            cwd,
             &format!(
                 "projects/:fullpath/jobs/{}/artifacts/gl-code-quality-report.json",
                 job_id
@@ -916,8 +1001,8 @@ fn gl_mr_annotations_inner(cwd: String, iid: i64) -> Result<Vec<CIAnnotation>, S
 /// 2 + N_jobs `glab api` calls, so it needs the same `spawn_blocking`
 /// treatment as everything else in this module.
 #[tauri::command]
-pub(crate) async fn gl_mr_annotations(cwd: String, iid: i64) -> Result<Vec<CIAnnotation>, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_annotations_inner(cwd, iid))
+pub(crate) async fn gl_mr_annotations(cwd: RepoDir, iid: i64) -> Result<Vec<CIAnnotation>, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_mr_annotations_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -962,7 +1047,7 @@ fn gl_issue_to_issue(v: &serde_json::Value) -> crate::types::Issue {
 /// `filter` accepts "assigned" (assigned to me), "created" (created by me), or "" (all open).
 /// Pagination: glab's `--per-page` to limit results.
 fn gl_list_issues_inner(
-    cwd: String,
+    cwd: &str,
     filter: String,
     limit: Option<i64>,
 ) -> Result<Vec<crate::types::Issue>, String> {
@@ -992,7 +1077,7 @@ fn gl_list_issues_inner(
         _ => {}
     }
     let mut cmd = hidden_cmd("glab");
-    cmd.args(&args).current_dir(&cwd);
+    cmd.args(&args).current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab not available: {}", e))?;
     if !output.status.success() {
@@ -1008,18 +1093,56 @@ fn gl_list_issues_inner(
 
 #[tauri::command]
 pub(crate) async fn gl_list_issues(
-    cwd: String,
+    cwd: RepoDir,
     filter: String,
     limit: Option<i64>,
 ) -> Result<Vec<crate::types::Issue>, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_list_issues_inner(cwd, filter, limit))
+    tauri::async_runtime::spawn_blocking(move || gl_list_issues_inner(cwd.as_str(), filter, limit))
         .await
         .map_err(|e| e.to_string())?
 }
 
+/// Run `glab mr create` with `args`, the description on stdin
+/// (`--description-file -`): on argv it hits Windows' ~32K command-line limit
+/// and any local user can read it with `ps`. A glab too old for that flag
+/// gets the description on argv, as before.
+fn gl_create_mr_run(
+    cwd: &str,
+    args: &[String],
+    body: String,
+) -> Result<std::process::Output, String> {
+    let run = |extra: &[&str], input: Option<String>| {
+        let mut cmd = hidden_cmd("glab");
+        cmd.args(args).args(extra).current_dir(cwd);
+        output_with_timeout_input(cmd, GLAB_TIMEOUT, input).map_err(|e| match e.kind() {
+            // glab may have created the MR before the deadline.
+            std::io::ErrorKind::TimedOut => format!(
+                "Failed to create MR: {}; it may have been created, reload the MR list before retrying",
+                e
+            ),
+            _ => format!("Failed to create MR: {}", e),
+        })
+    };
+    let output = run(&["--description-file", "-"], Some(body.clone()))?;
+    if !output.status.success()
+        && is_unknown_flag(
+            &String::from_utf8_lossy(&output.stderr),
+            "--description-file",
+        )
+    {
+        return run(&["--description", &body], None);
+    }
+    Ok(output)
+}
+
+/// Whether `stderr` is a CLI refusing `flag` as unknown (cobra's wording).
+fn is_unknown_flag(stderr: &str, flag: &str) -> bool {
+    stderr.contains(&format!("unknown flag: {}", flag))
+}
+
 /// Create a MR using `glab mr create`.
 fn gl_create_mr_inner(
-    cwd: String,
+    cwd: &str,
     title: String,
     body: String,
     source_branch: String,
@@ -1032,8 +1155,6 @@ fn gl_create_mr_inner(
         "create".to_string(),
         "--title".to_string(),
         title,
-        "--description".to_string(),
-        body,
         "--source-branch".to_string(),
         source_branch,
         "--target-branch".to_string(),
@@ -1057,10 +1178,7 @@ fn gl_create_mr_inner(
         }
     }
 
-    let mut cmd = hidden_cmd("glab");
-    cmd.args(&args).current_dir(&cwd);
-    let output = output_with_timeout(cmd, GLAB_TIMEOUT)
-        .map_err(|e| format!("Failed to create MR: {}", e))?;
+    let output = gl_create_mr_run(cwd, &args, body)?;
 
     if !output.status.success() {
         return Err(format!(
@@ -1078,7 +1196,7 @@ fn gl_create_mr_inner(
 
 #[tauri::command]
 pub(crate) async fn gl_create_mr(
-    cwd: String,
+    cwd: RepoDir,
     title: String,
     body: String,
     source_branch: String,
@@ -1088,7 +1206,7 @@ pub(crate) async fn gl_create_mr(
 ) -> Result<PullRequest, String> {
     tauri::async_runtime::spawn_blocking(move || {
         gl_create_mr_inner(
-            cwd,
+            cwd.as_str(),
             title,
             body,
             source_branch,
@@ -1136,12 +1254,11 @@ fn gl_merge_args(iid: i64, method: &str) -> Vec<String> {
     args
 }
 
-#[tauri::command]
-fn gl_merge_mr_inner(cwd: String, iid: i64, method: String) -> Result<(), String> {
+fn gl_merge_mr_inner(cwd: &str, iid: i64, method: String) -> Result<(), String> {
     let args = gl_merge_args(iid, &method);
 
     let mut cmd = hidden_cmd("glab");
-    cmd.args(&args).current_dir(&cwd);
+    cmd.args(&args).current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab mr merge: {}", e))?;
 
@@ -1155,8 +1272,8 @@ fn gl_merge_mr_inner(cwd: String, iid: i64, method: String) -> Result<(), String
 }
 
 #[tauri::command]
-pub(crate) async fn gl_merge_mr(cwd: String, iid: i64, method: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || gl_merge_mr_inner(cwd, iid, method))
+pub(crate) async fn gl_merge_mr(cwd: RepoDir, iid: i64, method: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || gl_merge_mr_inner(cwd.as_str(), iid, method))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1200,11 +1317,11 @@ fn gl_enable_auto_merge_args(iid: i64, method: &str) -> Vec<String> {
     args
 }
 
-fn gl_enable_auto_merge_inner(cwd: String, iid: i64, method: String) -> Result<(), String> {
+fn gl_enable_auto_merge_inner(cwd: &str, iid: i64, method: String) -> Result<(), String> {
     let args = gl_enable_auto_merge_args(iid, &method);
 
     let mut cmd = hidden_cmd("glab");
-    cmd.args(&args).current_dir(&cwd);
+    cmd.args(&args).current_dir(cwd);
     let output = output_with_timeout(cmd, GLAB_TIMEOUT)
         .map_err(|e| format!("glab mr merge --when-pipeline-succeeds: {}", e))?;
 
@@ -1219,13 +1336,15 @@ fn gl_enable_auto_merge_inner(cwd: String, iid: i64, method: String) -> Result<(
 
 #[tauri::command]
 pub(crate) async fn gl_enable_auto_merge(
-    cwd: String,
+    cwd: RepoDir,
     iid: i64,
     method: String,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || gl_enable_auto_merge_inner(cwd, iid, method))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        gl_enable_auto_merge_inner(cwd.as_str(), iid, method)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Cancel a queued merge-when-pipeline-succeeds.
@@ -1258,10 +1377,10 @@ fn gl_disable_auto_merge_args(iid: i64) -> Vec<String> {
     ]
 }
 
-fn gl_disable_auto_merge_inner(cwd: String, iid: i64) -> Result<(), String> {
+fn gl_disable_auto_merge_inner(cwd: &str, iid: i64) -> Result<(), String> {
     let args = gl_disable_auto_merge_args(iid);
     let mut cmd = hidden_cmd("glab");
-    cmd.args(&args).current_dir(&cwd);
+    cmd.args(&args).current_dir(cwd);
     let output = output_with_timeout(cmd, GLAB_TIMEOUT)
         .map_err(|e| format!("glab api cancel_merge_when_pipeline_succeeds: {}", e))?;
 
@@ -1275,18 +1394,17 @@ fn gl_disable_auto_merge_inner(cwd: String, iid: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_disable_auto_merge(cwd: String, iid: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || gl_disable_auto_merge_inner(cwd, iid))
+pub(crate) async fn gl_disable_auto_merge(cwd: RepoDir, iid: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || gl_disable_auto_merge_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Checkout a MR branch locally using `glab mr checkout`.
-#[tauri::command]
-fn gl_checkout_mr_inner(cwd: String, iid: i64) -> Result<(), String> {
+fn gl_checkout_mr_inner(cwd: &str, iid: i64) -> Result<(), String> {
     let mut cmd = hidden_cmd("glab");
     cmd.args(["mr", "checkout", &iid.to_string()])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab mr checkout: {}", e))?;
 
@@ -1300,17 +1418,17 @@ fn gl_checkout_mr_inner(cwd: String, iid: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_checkout_mr(cwd: String, iid: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || gl_checkout_mr_inner(cwd, iid))
+pub(crate) async fn gl_checkout_mr(cwd: RepoDir, iid: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || gl_checkout_mr_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Convert a draft MR to ready-for-review using `glab mr update --draft=false`.
-fn gl_convert_draft_to_ready_inner(cwd: String, iid: i64) -> Result<(), String> {
+fn gl_convert_draft_to_ready_inner(cwd: &str, iid: i64) -> Result<(), String> {
     let mut cmd = hidden_cmd("glab");
     cmd.args(["mr", "update", &iid.to_string(), "--draft=false"])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output = output_with_timeout(cmd, GLAB_TIMEOUT)
         .map_err(|e| format!("glab mr update (draft→ready): {}", e))?;
 
@@ -1324,8 +1442,43 @@ fn gl_convert_draft_to_ready_inner(cwd: String, iid: i64) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub(crate) async fn gl_convert_draft_to_ready(cwd: String, iid: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || gl_convert_draft_to_ready_inner(cwd, iid))
+pub(crate) async fn gl_convert_draft_to_ready(cwd: RepoDir, iid: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || gl_convert_draft_to_ready_inner(cwd.as_str(), iid))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Edit a MR's title and/or description via `glab api`, the fields sent as
+/// JSON on stdin (`glab_api_cmd`).
+fn gl_mr_edit_inner(
+    cwd: &str,
+    iid: i64,
+    title: Option<String>,
+    body: Option<String>,
+) -> Result<(), String> {
+    let fields = super::pr_edit::edit_fields(&title, &body, "description")?;
+    let endpoint = format!("projects/:fullpath/merge_requests/{}", iid);
+    let (cmd, input) = glab_api_cmd(cwd, "PUT", &endpoint, &fields);
+    let output = output_with_timeout_input(cmd, GLAB_TIMEOUT, input)
+        .map_err(|e| format!("glab api edit MR: {}", e))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "gl edit MR failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn gl_mr_edit(
+    cwd: RepoDir,
+    iid: i64,
+    title: Option<String>,
+    body: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || gl_mr_edit_inner(cwd.as_str(), iid, title, body))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1354,14 +1507,13 @@ fn gl_flatten_discussions(discussions: &[serde_json::Value]) -> Vec<serde_json::
 /// up (`path`/`line` stay empty TypeScript-side) — only *creating* an
 /// anchored comment already used the Discussions API, via
 /// `gl_mr_create_discussion`.
-#[tauri::command]
-fn gl_mr_notes_inner(cwd: String, iid: i64) -> Result<serde_json::Value, String> {
+fn gl_mr_notes_inner(cwd: &str, iid: i64) -> Result<serde_json::Value, String> {
     let endpoint = format!(
         "projects/:fullpath/merge_requests/{}/discussions?per_page=100",
         iid
     );
     let mut cmd = hidden_cmd("glab");
-    cmd.args(["api", &endpoint]).current_dir(&cwd);
+    cmd.args(["api", &endpoint]).current_dir(cwd);
     let output = output_with_timeout(cmd, GLAB_TIMEOUT)
         .map_err(|e| format!("glab api discussions: {}", e))?;
 
@@ -1381,8 +1533,8 @@ fn gl_mr_notes_inner(cwd: String, iid: i64) -> Result<serde_json::Value, String>
 }
 
 #[tauri::command]
-pub(crate) async fn gl_mr_notes(cwd: String, iid: i64) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_notes_inner(cwd, iid))
+pub(crate) async fn gl_mr_notes(cwd: RepoDir, iid: i64) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_mr_notes_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1390,23 +1542,10 @@ pub(crate) async fn gl_mr_notes(cwd: String, iid: i64) -> Result<serde_json::Val
 /// Create a note (comment) on a MR via `glab api`.
 ///
 /// Returns the created note as raw JSON — parsed TypeScript-side.
-fn gl_mr_create_note_inner(
-    cwd: String,
-    iid: i64,
-    body: String,
-) -> Result<serde_json::Value, String> {
+fn gl_mr_create_note_inner(cwd: &str, iid: i64, body: String) -> Result<serde_json::Value, String> {
     let endpoint = format!("projects/:fullpath/merge_requests/{}/notes", iid);
-    let mut cmd = hidden_cmd("glab");
-    cmd.args([
-        "api",
-        "-X",
-        "POST",
-        &endpoint,
-        "-f",
-        &format!("body={}", body),
-    ])
-    .current_dir(&cwd);
-    let output = output_with_timeout(cmd, GLAB_TIMEOUT)
+    let (cmd, input) = glab_api_cmd(cwd, "POST", &endpoint, &[("body", &body)]);
+    let output = output_with_timeout_input(cmd, GLAB_TIMEOUT, input)
         .map_err(|e| format!("glab api create note: {}", e))?;
 
     if !output.status.success() {
@@ -1422,37 +1561,23 @@ fn gl_mr_create_note_inner(
 
 #[tauri::command]
 pub(crate) async fn gl_mr_create_note(
-    cwd: String,
+    cwd: RepoDir,
     iid: i64,
     body: String,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_create_note_inner(cwd, iid, body))
+    tauri::async_runtime::spawn_blocking(move || gl_mr_create_note_inner(cwd.as_str(), iid, body))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Update a note on a MR via `glab api`.
-fn gl_mr_update_note_inner(
-    cwd: String,
-    iid: i64,
-    note_id: i64,
-    body: String,
-) -> Result<(), String> {
+fn gl_mr_update_note_inner(cwd: &str, iid: i64, note_id: i64, body: String) -> Result<(), String> {
     let endpoint = format!(
         "projects/:fullpath/merge_requests/{}/notes/{}",
         iid, note_id
     );
-    let mut cmd = hidden_cmd("glab");
-    cmd.args([
-        "api",
-        "-X",
-        "PUT",
-        &endpoint,
-        "-f",
-        &format!("body={}", body),
-    ])
-    .current_dir(&cwd);
-    let output = output_with_timeout(cmd, GLAB_TIMEOUT)
+    let (cmd, input) = glab_api_cmd(cwd, "PUT", &endpoint, &[("body", &body)]);
+    let output = output_with_timeout_input(cmd, GLAB_TIMEOUT, input)
         .map_err(|e| format!("glab api update note: {}", e))?;
 
     if !output.status.success() {
@@ -1466,25 +1591,27 @@ fn gl_mr_update_note_inner(
 
 #[tauri::command]
 pub(crate) async fn gl_mr_update_note(
-    cwd: String,
+    cwd: RepoDir,
     iid: i64,
     note_id: i64,
     body: String,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_update_note_inner(cwd, iid, note_id, body))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        gl_mr_update_note_inner(cwd.as_str(), iid, note_id, body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Delete a note on a MR via `glab api`.
-fn gl_mr_delete_note_inner(cwd: String, iid: i64, note_id: i64) -> Result<(), String> {
+fn gl_mr_delete_note_inner(cwd: &str, iid: i64, note_id: i64) -> Result<(), String> {
     let endpoint = format!(
         "projects/:fullpath/merge_requests/{}/notes/{}",
         iid, note_id
     );
     let mut cmd = hidden_cmd("glab");
     cmd.args(["api", "-X", "DELETE", &endpoint])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output = output_with_timeout(cmd, GLAB_TIMEOUT)
         .map_err(|e| format!("glab api delete note: {}", e))?;
 
@@ -1498,18 +1625,19 @@ fn gl_mr_delete_note_inner(cwd: String, iid: i64, note_id: i64) -> Result<(), St
 }
 
 #[tauri::command]
-pub(crate) async fn gl_mr_delete_note(cwd: String, iid: i64, note_id: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_delete_note_inner(cwd, iid, note_id))
-        .await
-        .map_err(|e| e.to_string())?
+pub(crate) async fn gl_mr_delete_note(cwd: RepoDir, iid: i64, note_id: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        gl_mr_delete_note_inner(cwd.as_str(), iid, note_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Approve a MR using `glab mr approve`.
-#[tauri::command]
-fn gl_approve_mr_inner(cwd: String, iid: i64) -> Result<(), String> {
+fn gl_approve_mr_inner(cwd: &str, iid: i64) -> Result<(), String> {
     let mut cmd = hidden_cmd("glab");
     cmd.args(["mr", "approve", &iid.to_string()])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab mr approve: {}", e))?;
 
@@ -1523,8 +1651,8 @@ fn gl_approve_mr_inner(cwd: String, iid: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_approve_mr(cwd: String, iid: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || gl_approve_mr_inner(cwd, iid))
+pub(crate) async fn gl_approve_mr(cwd: RepoDir, iid: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || gl_approve_mr_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1532,10 +1660,10 @@ pub(crate) async fn gl_approve_mr(cwd: String, iid: i64) -> Result<(), String> {
 /// Get approval status for a MR via `glab api`.
 ///
 /// Returns raw JSON — parsed TypeScript-side into PrReview[].
-fn gl_list_reviews_inner(cwd: String, iid: i64) -> Result<serde_json::Value, String> {
+fn gl_list_reviews_inner(cwd: &str, iid: i64) -> Result<serde_json::Value, String> {
     let endpoint = format!("projects/:fullpath/merge_requests/{}/approvals", iid);
     let mut cmd = hidden_cmd("glab");
-    cmd.args(["api", &endpoint]).current_dir(&cwd);
+    cmd.args(["api", &endpoint]).current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab api approvals: {}", e))?;
 
@@ -1549,16 +1677,16 @@ fn gl_list_reviews_inner(cwd: String, iid: i64) -> Result<serde_json::Value, Str
 }
 
 #[tauri::command]
-pub(crate) async fn gl_list_reviews(cwd: String, iid: i64) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_list_reviews_inner(cwd, iid))
+pub(crate) async fn gl_list_reviews(cwd: RepoDir, iid: i64) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_list_reviews_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Get the current GitLab user via `glab api /user`.
-fn gl_current_user_inner(cwd: String) -> Result<String, String> {
+fn gl_current_user_inner(cwd: &str) -> Result<String, String> {
     let mut cmd = hidden_cmd("glab");
-    cmd.args(["api", "/user"]).current_dir(&cwd);
+    cmd.args(["api", "/user"]).current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab api /user: {}", e))?;
 
@@ -1581,17 +1709,17 @@ fn gl_current_user_inner(cwd: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_current_user(cwd: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_current_user_inner(cwd))
+pub(crate) async fn gl_current_user(cwd: RepoDir) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_current_user_inner(cwd.as_str()))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// List reviewer candidates (project members with push access) via `glab api`.
-fn gl_reviewer_candidates_inner(cwd: String) -> Result<Vec<ReviewerCandidate>, String> {
+fn gl_reviewer_candidates_inner(cwd: &str) -> Result<Vec<ReviewerCandidate>, String> {
     let mut cmd = hidden_cmd("glab");
     cmd.args(["api", "projects/:fullpath/members/all?per_page=100"])
-        .current_dir(&cwd);
+        .current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab api members: {}", e))?;
 
@@ -1631,8 +1759,8 @@ fn gl_reviewer_candidates_inner(cwd: String) -> Result<Vec<ReviewerCandidate>, S
 }
 
 #[tauri::command]
-pub(crate) async fn gl_reviewer_candidates(cwd: String) -> Result<Vec<ReviewerCandidate>, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_reviewer_candidates_inner(cwd))
+pub(crate) async fn gl_reviewer_candidates(cwd: RepoDir) -> Result<Vec<ReviewerCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_reviewer_candidates_inner(cwd.as_str()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1664,14 +1792,14 @@ fn gl_resolve_member_id(cwd: &str, username: &str) -> Option<i64> {
 /// /merge_requests/:iid` with `reviewer_ids[]=<id>` per resolved username.
 #[tauri::command]
 pub(crate) async fn gl_request_reviewers(
-    cwd: String,
+    cwd: RepoDir,
     iid: i64,
     usernames: Vec<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let ids: Vec<i64> = usernames
             .iter()
-            .filter_map(|u| gl_resolve_member_id(&cwd, u))
+            .filter_map(|u| gl_resolve_member_id(cwd.as_str(), u))
             .collect();
         if ids.is_empty() {
             return Err(
@@ -1684,7 +1812,7 @@ pub(crate) async fn gl_request_reviewers(
         for id in &ids {
             cmd.args(["-f", &format!("reviewer_ids[]={}", id)]);
         }
-        cmd.current_dir(&cwd);
+        cmd.current_dir(cwd.as_str());
         let output = output_with_timeout(cmd, GLAB_TIMEOUT)
             .map_err(|e| format!("glab api request reviewers: {}", e))?;
         if !output.status.success() {
@@ -1701,7 +1829,7 @@ pub(crate) async fn gl_request_reviewers(
 
 /// List branch names for the project via `glab api`. Paginated at 100/page,
 /// deduped, case-insensitively sorted. Non-fatal on failure (returns partial).
-fn gl_branches_inner(cwd: String) -> Result<Vec<String>, String> {
+fn gl_branches_inner(cwd: &str) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for page in 1..=10 {
@@ -1710,7 +1838,7 @@ fn gl_branches_inner(cwd: String) -> Result<Vec<String>, String> {
             page
         );
         let mut cmd = hidden_cmd("glab");
-        cmd.args(["api", &endpoint]).current_dir(&cwd);
+        cmd.args(["api", &endpoint]).current_dir(cwd);
         let output = output_with_timeout(cmd, GLAB_TIMEOUT)
             .map_err(|e| format!("glab api branches: {}", e))?;
         if !output.status.success() {
@@ -1741,20 +1869,20 @@ fn gl_branches_inner(cwd: String) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_branches(cwd: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_branches_inner(cwd))
+pub(crate) async fn gl_branches(cwd: RepoDir) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_branches_inner(cwd.as_str()))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// List file paths changed in a MR via `glab api` (diffs endpoint).
-fn gl_mr_files_inner(cwd: String, iid: i64) -> Result<Vec<String>, String> {
+fn gl_mr_files_inner(cwd: &str, iid: i64) -> Result<Vec<String>, String> {
     let endpoint = format!(
         "projects/:fullpath/merge_requests/{}/diffs?per_page=100",
         iid
     );
     let mut cmd = hidden_cmd("glab");
-    cmd.args(["api", &endpoint]).current_dir(&cwd);
+    cmd.args(["api", &endpoint]).current_dir(cwd);
     let output =
         output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab api mr diffs: {}", e))?;
 
@@ -1778,10 +1906,43 @@ fn gl_mr_files_inner(cwd: String, iid: i64) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn gl_mr_files(cwd: String, iid: i64) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || gl_mr_files_inner(cwd, iid))
+pub(crate) async fn gl_mr_files(cwd: RepoDir, iid: i64) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || gl_mr_files_inner(cwd.as_str(), iid))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// JSON body of a new MR discussion: the comment, and its diff-line position
+/// when there is enough context for one (both shas and the path). Values are
+/// strings, as the `-f` fields they replace were.
+fn discussion_body(
+    body: &str,
+    base_sha: &str,
+    start_sha: &str,
+    head_sha: &str,
+    old_line: Option<i64>,
+    new_line: Option<i64>,
+    path: &str,
+) -> serde_json::Value {
+    let mut request = serde_json::json!({ "body": body });
+    if !base_sha.is_empty() && !head_sha.is_empty() && !path.is_empty() {
+        let mut position = serde_json::json!({
+            "base_sha": base_sha,
+            "start_sha": start_sha,
+            "head_sha": head_sha,
+            "position_type": "text",
+            "new_path": path,
+            "old_path": path,
+        });
+        if let Some(nl) = new_line {
+            position["new_line"] = serde_json::Value::String(nl.to_string());
+        }
+        if let Some(ol) = old_line {
+            position["old_line"] = serde_json::Value::String(ol.to_string());
+        }
+        request["position"] = position;
+    }
+    request
 }
 
 /// Create a diff-line anchored discussion on a MR via the GitLab Discussions API.
@@ -1801,7 +1962,7 @@ pub(crate) async fn gl_mr_files(cwd: String, iid: i64) -> Result<Vec<String>, St
 // fix; deferred out of this chore(ci) PR. See PR1 clippy cleanup notes.
 #[allow(clippy::too_many_arguments)]
 fn gl_mr_create_discussion_inner(
-    cwd: String,
+    cwd: &str,
     iid: i64,
     body: String,
     base_sha: String,
@@ -1813,44 +1974,12 @@ fn gl_mr_create_discussion_inner(
 ) -> Result<serde_json::Value, String> {
     let endpoint = format!("projects/:fullpath/merge_requests/{}/discussions", iid);
 
-    // Build args for `glab api -X POST`.
-    let mut args: Vec<String> = vec![
-        "api".to_string(),
-        "-X".to_string(),
-        "POST".to_string(),
-        endpoint.clone(),
-        "-f".to_string(),
-        format!("body={}", body),
-    ];
-
-    // Attach diff-line position when we have enough context.
-    let has_position = !base_sha.is_empty() && !head_sha.is_empty() && !path.is_empty();
-    if has_position {
-        args.extend([
-            "-f".to_string(),
-            format!("position[base_sha]={}", base_sha),
-            "-f".to_string(),
-            format!("position[start_sha]={}", start_sha),
-            "-f".to_string(),
-            format!("position[head_sha]={}", head_sha),
-            "-f".to_string(),
-            "position[position_type]=text".to_string(),
-            "-f".to_string(),
-            format!("position[new_path]={}", path),
-            "-f".to_string(),
-            format!("position[old_path]={}", path),
-        ]);
-        if let Some(nl) = new_line {
-            args.extend(["-f".to_string(), format!("position[new_line]={}", nl)]);
-        }
-        if let Some(ol) = old_line {
-            args.extend(["-f".to_string(), format!("position[old_line]={}", ol)]);
-        }
-    }
-
-    let mut cmd = hidden_cmd("glab");
-    cmd.args(&args).current_dir(&cwd);
-    let output = output_with_timeout(cmd, GLAB_TIMEOUT)
+    let request = discussion_body(
+        &body, &base_sha, &start_sha, &head_sha, old_line, new_line, &path,
+    );
+    // The body as JSON on stdin, never on argv (see `pr_edit::fields_json`).
+    let (cmd, input) = glab_api_json_cmd(cwd, "POST", &endpoint, Some(request.to_string()));
+    let output = output_with_timeout_input(cmd, GLAB_TIMEOUT, input)
         .map_err(|e| format!("glab api create discussion: {}", e))?;
 
     if !output.status.success() {
@@ -1871,7 +2000,7 @@ fn gl_mr_create_discussion_inner(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(crate) async fn gl_mr_create_discussion(
-    cwd: String,
+    cwd: RepoDir,
     iid: i64,
     body: String,
     base_sha: String,
@@ -1883,7 +2012,15 @@ pub(crate) async fn gl_mr_create_discussion(
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         gl_mr_create_discussion_inner(
-            cwd, iid, body, base_sha, start_sha, head_sha, old_line, new_line, path,
+            cwd.as_str(),
+            iid,
+            body,
+            base_sha,
+            start_sha,
+            head_sha,
+            old_line,
+            new_line,
+            path,
         )
     })
     .await
@@ -1923,20 +2060,42 @@ fn map_gl_reaction(r: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-/// Run any `glab api` call with optional `-f key=value` fields.
+/// A `glab api` command and the stdin it takes: `fields` as a JSON object of
+/// strings (`--input -`), never on argv (see `pr_edit::fields_json`).
+fn glab_api_cmd(
+    cwd: &str,
+    method: &str,
+    endpoint: &str,
+    fields: &[(&str, &str)],
+) -> (std::process::Command, Option<String>) {
+    glab_api_json_cmd(cwd, method, endpoint, super::pr_edit::fields_json(fields))
+}
+
+/// [`glab_api_cmd`] with a JSON body of any shape (`None`: no body).
+fn glab_api_json_cmd(
+    cwd: &str,
+    method: &str,
+    endpoint: &str,
+    input: Option<String>,
+) -> (std::process::Command, Option<String>) {
+    let mut cmd = hidden_cmd("glab");
+    cmd.args(["api", "-X", method, endpoint]).current_dir(cwd);
+    if input.is_some() {
+        cmd.args(["-H", "Content-Type: application/json", "--input", "-"]);
+    }
+    (cmd, input)
+}
+
+/// Run any `glab api` call with optional string fields (`glab_api_cmd`).
 fn glab_api(
     cwd: &str,
     method: &str,
     endpoint: &str,
     fields: &[(&str, &str)],
 ) -> Result<serde_json::Value, String> {
-    let mut cmd = hidden_cmd("glab");
-    cmd.args(["api", "-X", method, endpoint]);
-    for (k, v) in fields {
-        cmd.args(["-f", &format!("{}={}", k, v)]);
-    }
-    cmd.current_dir(cwd);
-    let output = output_with_timeout(cmd, GLAB_TIMEOUT).map_err(|e| format!("glab api: {}", e))?;
+    let (cmd, input) = glab_api_cmd(cwd, method, endpoint, fields);
+    let output = output_with_timeout_input(cmd, GLAB_TIMEOUT, input)
+        .map_err(|e| format!("glab api: {}", e))?;
     if !output.status.success() {
         return Err(format!(
             "glab api {} {}: {}",
@@ -1969,14 +2128,14 @@ fn award_emoji_path(iid: i64, target_type: &str, target_id: i64) -> String {
 /// Emoji names are normalised to GitHub reaction content strings.
 #[tauri::command]
 pub(crate) async fn gl_list_reactions(
-    cwd: String,
+    cwd: RepoDir,
     iid: i64,
     target_type: String,
     target_id: i64,
 ) -> Result<Vec<serde_json::Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = award_emoji_path(iid, &target_type, target_id);
-        let v = glab_api(&cwd, "GET", &path, &[])?;
+        let v = glab_api(cwd.as_str(), "GET", &path, &[])?;
         Ok(v.as_array()
             .map(|a| a.iter().map(map_gl_reaction).collect())
             .unwrap_or_default())
@@ -1989,7 +2148,7 @@ pub(crate) async fn gl_list_reactions(
 /// `content` uses GitHub reaction content strings (normalised to GitLab names internally).
 #[tauri::command]
 pub(crate) async fn gl_add_reaction(
-    cwd: String,
+    cwd: RepoDir,
     iid: i64,
     target_type: String,
     target_id: i64,
@@ -1998,7 +2157,7 @@ pub(crate) async fn gl_add_reaction(
     tauri::async_runtime::spawn_blocking(move || {
         let gl_name = gh_content_to_gl(&content).to_string();
         let path = award_emoji_path(iid, &target_type, target_id);
-        let v = glab_api(&cwd, "POST", &path, &[("name", &gl_name)])?;
+        let v = glab_api(cwd.as_str(), "POST", &path, &[("name", &gl_name)])?;
         Ok(map_gl_reaction(&v))
     })
     .await
@@ -2008,7 +2167,7 @@ pub(crate) async fn gl_add_reaction(
 /// Delete an award emoji (reaction) from a MR or note.
 #[tauri::command]
 pub(crate) async fn gl_delete_reaction(
-    cwd: String,
+    cwd: RepoDir,
     iid: i64,
     target_type: String,
     target_id: i64,
@@ -2017,11 +2176,47 @@ pub(crate) async fn gl_delete_reaction(
     tauri::async_runtime::spawn_blocking(move || {
         let base = award_emoji_path(iid, &target_type, target_id);
         let path = format!("{}/{}", base, reaction_id);
-        glab_api(&cwd, "DELETE", &path, &[])?;
+        glab_api(cwd.as_str(), "DELETE", &path, &[])?;
         Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod gl_create_mr_tests {
+    use super::{discussion_body, is_unknown_flag};
+
+    #[test]
+    fn a_discussion_carries_its_position_as_an_object() {
+        let b = discussion_body("x\ny", "b", "s", "h", None, Some(12), "src/a.rs");
+        assert_eq!(
+            b,
+            serde_json::json!({
+                "body": "x\ny",
+                "position": {
+                    "base_sha": "b", "start_sha": "s", "head_sha": "h",
+                    "position_type": "text", "new_path": "src/a.rs", "old_path": "src/a.rs",
+                    "new_line": "12",
+                }
+            })
+        );
+        assert_eq!(
+            discussion_body("x", "", "s", "h", Some(1), None, "a"),
+            serde_json::json!({ "body": "x" })
+        );
+    }
+
+    #[test]
+    fn an_old_glab_without_description_file_is_recognised() {
+        let old = "Error: unknown flag: --description-file\nUsage: ...";
+        assert!(is_unknown_flag(old, "--description-file"));
+        assert!(!is_unknown_flag(
+            "unknown flag: --draft",
+            "--description-file"
+        ));
+        assert!(!is_unknown_flag("403 Forbidden", "--description-file"));
+    }
 }
 
 #[cfg(test)]
@@ -2173,6 +2368,17 @@ mod gl_diff_stats_from_files_tests {
             "diff": "--- a/a.rs\n+++ b/a.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n"
         })];
         assert_eq!(gl_diff_stats_from_files(&files), (1, 1));
+    }
+
+    #[test]
+    fn counts_hunk_lines_whose_content_starts_with_dash_dash_or_plus_plus() {
+        // A removed SQL comment `-- note` is the diff line `--- note`, an added
+        // `++x` is `+++x`: inside a hunk they are changes, not file headers.
+        let files = vec![json!({
+            "new_path": "q.sql",
+            "diff": "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n--- note\n+++x\n ctx\n---- y\n++++ z\n"
+        })];
+        assert_eq!(gl_diff_stats_from_files(&files), (2, 2));
     }
 
     #[test]
@@ -2711,5 +2917,105 @@ mod gl_disable_auto_merge_args_tests {
             .any(|a| a.contains("merge_when_pipeline_succeeds=")));
         assert!(!args.iter().any(|a| a == "-f"));
         assert!(!args.iter().any(|a| a == "PUT"));
+    }
+}
+
+#[cfg(test)]
+mod gl_pipeline_checks_tests {
+    use super::{gl_is_merge_ref, gl_merge_pipeline_commit, gl_pipeline_checks};
+    use serde_json::json;
+
+    #[test]
+    fn keeps_only_the_most_recent_pipeline() {
+        // GitLab lists an MR's pipelines newest first; an old failed one must
+        // not show as a check (nor keep a "created" one polled for ever).
+        let arr = json!([
+            {"id": 30, "status": "success", "web_url": "u30", "sha": "c30"},
+            {"id": 20, "status": "failed", "web_url": "u20"},
+            {"id": 10, "status": "created", "web_url": "u10"}
+        ]);
+        let checks = gl_pipeline_checks(arr.as_array().unwrap());
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "Pipeline #30");
+        assert_eq!(checks[0].conclusion, "SUCCESS");
+        assert_eq!(checks[0].details_url, "u30");
+        // The pipeline's commit, which after a push may not be the MR's head yet.
+        assert_eq!(checks[0].commit_sha, "c30");
+    }
+
+    #[test]
+    fn a_merged_results_pipeline_does_not_name_a_head() {
+        // Its sha is the temporary merge commit GitLab made, never the head.
+        for r in ["refs/merge-requests/7/merge", "refs/merge-requests/7/train"] {
+            let arr = json!([{"id": 1, "status": "success", "sha": "m", "ref": r}]);
+            assert_eq!(
+                gl_pipeline_checks(arr.as_array().unwrap())[0].commit_sha,
+                "",
+                "{}",
+                r
+            );
+        }
+        // A branch pipeline names its head, whatever the branch is called.
+        for r in ["refs/merge-requests/7/head", "fix/merge", "release/train"] {
+            let arr = json!([{"id": 1, "status": "success", "sha": "h", "ref": r}]);
+            assert_eq!(
+                gl_pipeline_checks(arr.as_array().unwrap())[0].commit_sha,
+                "h",
+                "{}",
+                r
+            );
+        }
+    }
+
+    #[test]
+    fn a_merged_results_pipeline_is_the_heads_when_gitlab_says_so() {
+        // With merged-results pipelines (the Premium default) every pipeline
+        // runs on a merge commit, so the MR's `head_pipeline` tells which one
+        // is the head's: that one is reported as the head, an older one keeps
+        // its own sha, which the CI tab reads as another commit's.
+        let p = json!({"id": 31, "sha": "m31", "ref": "refs/merge-requests/7/merge"});
+        let mr = json!({"sha": "h", "diff_refs": {"head_sha": "h"}, "head_pipeline": {"id": 31}});
+        assert_eq!(gl_merge_pipeline_commit(&p, &mr), "h");
+        let older = json!({"sha": "h", "head_pipeline": {"id": 32}});
+        assert_eq!(gl_merge_pipeline_commit(&p, &older), "m31");
+        let none = json!({"sha": "h", "head_pipeline": null});
+        assert_eq!(gl_merge_pipeline_commit(&p, &none), "m31");
+        assert!(gl_is_merge_ref(&p));
+        assert!(!gl_is_merge_ref(&json!({"ref": "fix/merge"})));
+    }
+
+    #[test]
+    fn maps_running_and_not_started_states() {
+        let running = json!([{"id": 1, "status": "running", "web_url": ""}]);
+        assert_eq!(
+            gl_pipeline_checks(running.as_array().unwrap())[0].conclusion,
+            "IN_PROGRESS"
+        );
+        let created = json!([{"id": 1, "status": "created", "web_url": ""}]);
+        let c = &gl_pipeline_checks(created.as_array().unwrap())[0];
+        assert_eq!(c.conclusion, "");
+        assert_eq!(c.state, "created");
+    }
+
+    #[test]
+    fn forbidden_or_not_found_means_no_ci() {
+        use super::gl_pipelines_unavailable;
+        assert!(gl_pipelines_unavailable(
+            "glab api pipelines: glab: 403 Forbidden (HTTP 403)"
+        ));
+        assert!(gl_pipelines_unavailable(
+            "glab api pipelines: glab: 404 Not Found (HTTP 404)"
+        ));
+        assert!(!gl_pipelines_unavailable(
+            "glab api pipelines: glab: 500 Internal Server Error (HTTP 500)"
+        ));
+        assert!(!gl_pipelines_unavailable(
+            "glab api pipelines: dial tcp: i/o timeout"
+        ));
+    }
+
+    #[test]
+    fn no_pipeline_no_check() {
+        assert!(gl_pipeline_checks(&[]).is_empty());
     }
 }

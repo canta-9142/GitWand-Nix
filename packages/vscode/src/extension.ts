@@ -8,6 +8,7 @@
  * - Commandes resolveFile et resolveAll
  */
 
+import { isUtf8 } from "node:buffer";
 import * as vscode from "vscode";
 import {
   resolve,
@@ -48,7 +49,8 @@ function isResolvableHunk(
   classification: { type: ConflictType; confidence: ConfidenceScore },
   minConfidence: Confidence,
 ): boolean {
-  if (classification.type === "complex") return false;
+  // token_level_merge is only ever proposed: the engine never applies it, whatever its confidence.
+  if (classification.type === "complex" || classification.type === "token_level_merge") return false;
   return (CONFIDENCE_RANK[classification.confidence.label] ?? 0) >= CONFIDENCE_RANK[minConfidence];
 }
 
@@ -66,6 +68,8 @@ const TYPE_LABELS: Record<ConflictType, string> = {
   complex: "Complex conflict",
   llm_proposed: "LLM-proposed resolution (experimental)",
   refactoring_aware_merge: "Refactoring-aware merge (experimental)",
+  token_level_merge: "Line/token merge proposed, needs your confirmation",
+  format_semantic: "Merged by a format-aware resolver (JSON, YAML, Markdown…)",
 };
 
 /** Icônes par type */
@@ -82,6 +86,8 @@ const TYPE_ICONS: Record<ConflictType, string> = {
   complex: "\u2717",
   llm_proposed: "\u2713",
   refactoring_aware_merge: "\u2713",
+  token_level_merge: "\u2717",
+  format_semantic: "\u2713",
 };
 
 // ─── Diagnostics Provider ───────────────────────────────────────
@@ -339,6 +345,7 @@ async function cmdResolveAll() {
     try {
       const bytes = await vscode.workspace.fs.readFile(uri);
       if (bytes.length > MAX_FILE_SIZE) continue;
+      if (!isUtf8(bytes)) continue; // decoded, its invalid bytes would be lost
       content = Buffer.from(bytes).toString("utf8");
     } catch {
       continue;
@@ -410,6 +417,7 @@ async function cmdStatus() {
     try {
       const bytes = await vscode.workspace.fs.readFile(uri);
       if (bytes.length > MAX_FILE_SIZE) continue;
+      if (!isUtf8(bytes)) continue; // decoded, its invalid bytes would be lost
       content = Buffer.from(bytes).toString("utf8");
     } catch {
       continue;

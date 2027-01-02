@@ -59,7 +59,7 @@ const NETWORK_PROBE_HOSTS: Partial<Record<RegenEcosystem["id"], string>> = {
 };
 
 /** Budget de la sonde DNS hors-ligne — rapide, ne doit jamais bloquer longtemps. */
-const OFFLINE_PROBE_TIMEOUT_MS = 2_000;
+const OFFLINE_PROBE_TIMEOUT_MS = 5_000;
 
 /**
  * Fix round 1 (Important #2) — AGENTS.md : « Strip environment variables
@@ -374,17 +374,21 @@ async function addWorktree(
 }
 
 async function removeWorktree(repoRoot: string, worktreeDir: string): Promise<void> {
-  try {
-    await execFileAsync("git", ["worktree", "remove", "--force", worktreeDir], {
+  const unregister = () =>
+    execFileAsync("git", ["worktree", "remove", "--force", worktreeDir], {
       cwd: repoRoot,
       env: buildGitSpawnEnv(),
     });
+  try {
+    await unregister();
   } catch {
     // Best-effort fallback : le worktree n'est peut-être jamais devenu un
     // vrai worktree git (échec avant/pendant `git worktree add`) — on
     // s'assure quand même que rien ne reste sur disque.
     await rm(worktreeDir, { recursive: true, force: true }).catch(() => {});
-    await execFileAsync("git", ["worktree", "prune"], { cwd: repoRoot, env: buildGitSpawnEnv() }).catch(() => {});
+    // Le dossier parti, git n'oublie que lui. Jamais `git worktree prune`, qui
+    // oublierait aussi ceux d'un disque non connecté.
+    await unregister().catch(() => {});
   }
 }
 

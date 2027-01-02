@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, onActivated, onDeactivated, onMounted } from "vue";
 import {
   gitSubmoduleList,
   gitSubmoduleUpdate,
@@ -18,7 +18,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "close"): void;
-  (e: "open-tab", path: string): void;
+  /** Path relative to `cwd`: the parent checks the folder before opening it. */
+  (e: "open-submodule", path: string): void;
   /** Ask the parent to re-run the (network-bound) submodule update check. */
   (e: "refresh-updates"): void;
 }>();
@@ -103,8 +104,7 @@ async function addSubmodule() {
 }
 
 function openInTab(sub: SubmoduleEntry) {
-  const fullPath = props.cwd.replace(/\\/g, "/").replace(/\/$/, "") + "/" + sub.path;
-  emit("open-tab", fullPath);
+  emit("open-submodule", sub.path);
 }
 
 function statusLabel(status: SubmoduleEntry["status"]): string {
@@ -115,6 +115,13 @@ function statusLabel(status: SubmoduleEntry["status"]): string {
 
 const uninitCount = () => submodules.value.filter(s => s.status === "uninitialized").length;
 
+// Kept alive in the workspace's pane (v4): shown again after being hidden, read the list again
+// (an agent may have changed it). Not on the first show: the mount reads it.
+let wasHidden = false;
+onDeactivated(() => (wasHidden = true));
+onActivated(() => {
+  if (wasHidden) void loadSubmodules();
+});
 onMounted(() => {
   void loadSubmodules();
   // Refresh the update check on open so badges reflect the current remote state.

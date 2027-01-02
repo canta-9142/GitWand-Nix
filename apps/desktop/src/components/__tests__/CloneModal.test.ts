@@ -53,14 +53,14 @@ function mount() {
   app.mount(container);
 }
 
-function fillFormAndSubmit() {
+async function fillFormAndSubmit(url = "https://github.com/org/repo.git") {
   const urlInput = document.body.querySelector<HTMLInputElement>("#cm-url")!;
-  urlInput.value = "https://github.com/org/repo.git";
+  urlInput.value = url;
   urlInput.dispatchEvent(new Event("input"));
 
-  const parentInput = document.body.querySelector<HTMLInputElement>("#cm-parent")!;
-  parentInput.value = "/tmp/parent";
-  parentInput.dispatchEvent(new Event("input"));
+  // The parent folder comes from the picker only.
+  document.body.querySelector<HTMLButtonElement>(".cm-browse")!.click();
+  await vi.waitFor(() => expect(document.body.querySelector<HTMLInputElement>("#cm-parent")!.value).toBe("/tmp/parent"));
 
   const form = document.body.querySelector("form.cm-form")!;
   form.dispatchEvent(new Event("submit", { cancelable: true }));
@@ -73,7 +73,7 @@ function pctText(): string {
 describe("CloneModal — progress bar percent", () => {
   it("never regresses when a later event reports a lower raw percent than a previous one", async () => {
     mount();
-    fillFormAndSubmit();
+    await fillFormAndSubmit();
     await nextTick();
     await nextTick();
 
@@ -96,7 +96,7 @@ describe("CloneModal — progress bar percent", () => {
 
   it("resets clonePercent to 0 when a new clone starts after a failed one", async () => {
     mount();
-    fillFormAndSubmit();
+    await fillFormAndSubmit();
     await nextTick();
     await nextTick();
 
@@ -111,10 +111,35 @@ describe("CloneModal — progress bar percent", () => {
 
     // A fresh clone attempt must start the bar back at the "init" floor, not
     // continue from the previous attempt's high-water mark.
-    fillFormAndSubmit();
+    await fillFormAndSubmit();
     await nextTick();
     await nextTick();
 
     expect(pctText()).toBe("2%"); // "init" stage floor
+  });
+});
+
+describe("CloneModal: a name reserved by Git", () => {
+  it("refuses an address that would create a git folder", async () => {
+    const { gitClone } = await import("../../utils/backend");
+    vi.mocked(gitClone).mockClear();
+    mount();
+    await fillFormAndSubmit();
+    await nextTick();
+    await nextTick();
+    expect(gitClone).toHaveBeenCalledTimes(1); // the ordinary address goes through
+
+    app!.unmount();
+    vi.mocked(gitClone).mockClear();
+    for (const url of ["https://example.com/x/.git.git", "https://example.com/x/.GIT", "git@example.com:.git.git", "https://example.com/x\\.GIT"]) {
+      mount();
+      await fillFormAndSubmit(url);
+      await nextTick();
+      await nextTick();
+      expect(gitClone, url).not.toHaveBeenCalled();
+      expect(document.body.querySelector(".cm-error")?.textContent, url).toContain("clone.reservedName");
+      app!.unmount();
+      container!.remove();
+    }
   });
 });

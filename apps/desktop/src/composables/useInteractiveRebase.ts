@@ -13,7 +13,8 @@
  */
 
 import { ref, computed } from "vue";
-import { gitExec, gitInteractiveRebase } from "../utils/backend";
+import { gitExec, gitInteractiveRebase, gitOperationAction, gitRepoState } from "../utils/backend";
+import { checkRevision } from "../utils/revision";
 
 // ─── Types ──────────────────────────────────────────────────
 
@@ -145,7 +146,7 @@ export function useInteractiveRebase() {
     try {
       const result = await gitExec(cwd, [
         "log", "--reverse", "--format=%h\t%H\t%s\t%an\t%cr",
-        `${base}..HEAD`,
+        checkRevision(`${base}..HEAD`),
       ]);
       if (result.exitCode !== 0) throw new Error(result.stderr || "git log failed");
 
@@ -172,60 +173,22 @@ export function useInteractiveRebase() {
 
   async function detectRebaseState(cwd: string): Promise<RebaseProgress | null> {
     try {
-      // Most reliable check: `git status` long-form mentions
-      // "interactive rebase in progress" (English) or
-      // "rebase interactif en cours" (French) when a rebase is active.
-      // We force English output with LC_ALL=C via a harmless -c flag.
-      const st = await gitExec(cwd, [
-        "-c", "advice.statusHints=true",
-        "status",
-      ]);
-      const statusText = st.stdout;
-
-      // Match specifically the rebase-in-progress message, NOT the branch name
-      const isRebasing =
-        /interactive rebase in progress/.test(statusText) ||
-        /rebase interactif en cours/.test(statusText) ||
-        /You are currently rebasing/.test(statusText) ||
-        /Vous êtes en train de rebaser/.test(statusText);
-
-      if (!isRebasing) {
+      // Read the operation state from the .git directory (rebase-merge /
+      // rebase-apply) rather than parsing `git status` prose, which is
+      // translated — a rebase run under a locale we didn't list went unseen.
+      const repo = await gitRepoState(cwd);
+      if (repo.state !== "rebase" && repo.state !== "rebase_interactive") {
         progress.value = null;
         return null;
       }
 
-      // Parse step/total from status output
-      let step = 0;
-      let total = 0;
-      let headName = "";
-
-      const branchMatch = statusText.match(/rebasing branch '([^']+)'/);
-      if (branchMatch) headName = branchMatch[1];
-
-      const doneMatch = statusText.match(/\((\d+) commands? done\)/);
-      if (doneMatch) step = parseInt(doneMatch[1], 10);
-
-      const remainMatch = statusText.match(/\((\d+) remaining commands?\)/);
-      if (remainMatch) total = step + parseInt(remainMatch[1], 10);
-      else total = step;
-
-      // Get REBASE_HEAD for current hash
-      const rh = await gitExec(cwd, ["rev-parse", "--verify", "--quiet", "REBASE_HEAD"]);
-      const currentHash = rh.exitCode === 0 ? rh.stdout.trim().slice(0, 7) : "";
-
-      // Conflict detection via porcelain status
-      const conflictCheck = await gitExec(cwd, ["status", "--porcelain"]);
-      const hasConflict = conflictCheck.stdout.split("\n").some(
-        (l) => l.startsWith("UU ") || l.startsWith("AA ") || l.startsWith("UD ") || l.startsWith("DU "),
-      );
-
       const state: RebaseProgress = {
         inProgress: true,
-        step,
-        total,
-        currentHash,
-        hasConflict,
-        headName,
+        step: repo.step,
+        total: repo.total,
+        currentHash: repo.operationHead?.slice(0, 7) ?? "",
+        hasConflict: repo.hasConflict,
+        headName: repo.targetBranch ?? "",
       };
       progress.value = state;
       return state;
@@ -233,6 +196,18 @@ export function useInteractiveRebase() {
       progress.value = null;
       return null;
     }
+  }
+
+  /**
+   * After a failed `--continue` / `--skip`: is the rebase still halted on a
+   * merge conflict? A fresh conflict prints `CONFLICT` / `could not apply`,
+   * but continuing with conflicts still unresolved prints `<file>: needs
+   * merge` instead (#223) — so ask the repo rather than parse stderr alone.
+   */
+  async function haltedOnConflict(cwd: string, stderr: string): Promise<boolean> {
+    const state = await detectRebaseState(cwd);
+    if (state?.inProgress && state.hasConflict) return true;
+    return !!state?.inProgress && (stderr.includes("CONFLICT") || stderr.includes("could not apply"));
   }
 
   // ── Start interactive rebase ──────────────────────────────
@@ -302,28 +277,24 @@ export function useInteractiveRebase() {
 
   // ── Continue / Abort / Skip ───────────────────────────────
 
-  async function rebaseContinue(cwd: string): Promise<{ success: boolean; conflict?: boolean; error?: string; inProgress?: boolean }> {
+  /** Resume the rebase, by its next commit when `action` is `skip`. */
+  async function resume(cwd: string, action: "continue" | "skip"): Promise<{ success: boolean; conflict?: boolean; error?: string; inProgress?: boolean }> {
     isRunning.value = true;
     error.value = null;
     try {
-      // Need to set sequence.editor=true to skip editor on reword commits
-      const result = await gitExec(cwd, [
-        "-c", "sequence.editor=true",
-        "rebase", "--continue",
-      ]);
-      if (result.exitCode !== 0) {
-        if (result.stderr.includes("CONFLICT") || result.stderr.includes("could not apply")) {
-          await detectRebaseState(cwd);
-          return { success: true, conflict: true, inProgress: true };
-        }
-        throw new Error(result.stderr || "rebase --continue failed");
+      let halted: boolean;
+      try {
+        ({ halted } = await gitOperationAction(cwd, "rebase", action));
+      } catch (err: any) {
+        if (!(await haltedOnConflict(cwd, err.message))) throw err;
+        halted = true;
       }
-      // Even on exit-0 the rebase may have hit another halt (next `edit`/`split`).
-      // Probe state and surface the halt via `inProgress` — `conflict` remains
-      // reserved for merge-conflict halts specifically.
+      // Even without an error the rebase may have hit another halt: a conflict,
+      // or the next `edit`/`split`. Probe state and surface it via `inProgress`;
+      // `conflict` remains reserved for merge-conflict halts specifically.
       const state = await detectRebaseState(cwd);
       if (state?.inProgress) {
-        return { success: true, conflict: state.hasConflict, inProgress: true };
+        return { success: true, conflict: halted || state.hasConflict, inProgress: true };
       }
       progress.value = null;
       clearPendingSplits();
@@ -335,46 +306,20 @@ export function useInteractiveRebase() {
       isRunning.value = false;
     }
   }
+
+  const rebaseContinue = (cwd: string) => resume(cwd, "continue");
+  const rebaseSkip = (cwd: string) => resume(cwd, "skip");
 
   async function rebaseAbort(cwd: string): Promise<void> {
     isRunning.value = true;
     error.value = null;
     try {
-      const result = await gitExec(cwd, ["rebase", "--abort"]);
-      if (result.exitCode !== 0) throw new Error(result.stderr || "rebase --abort failed");
+      await gitOperationAction(cwd, "rebase", "abort");
       progress.value = null;
       todoEntries.value = [];
       clearPendingSplits();
     } catch (err: any) {
       error.value = err.message;
-    } finally {
-      isRunning.value = false;
-    }
-  }
-
-  async function rebaseSkip(cwd: string): Promise<{ success: boolean; conflict?: boolean; error?: string; inProgress?: boolean }> {
-    isRunning.value = true;
-    error.value = null;
-    try {
-      const result = await gitExec(cwd, ["rebase", "--skip"]);
-      if (result.exitCode !== 0) {
-        if (result.stderr.includes("CONFLICT") || result.stderr.includes("could not apply")) {
-          await detectRebaseState(cwd);
-          return { success: true, conflict: true, inProgress: true };
-        }
-        throw new Error(result.stderr || "rebase --skip failed");
-      }
-      // Skip may land on another halt (edit/split on the next commit).
-      const state = await detectRebaseState(cwd);
-      if (state?.inProgress) {
-        return { success: true, conflict: state.hasConflict, inProgress: true };
-      }
-      progress.value = null;
-      clearPendingSplits();
-      return { success: true, inProgress: false };
-    } catch (err: any) {
-      error.value = err.message;
-      return { success: false, error: err.message };
     } finally {
       isRunning.value = false;
     }

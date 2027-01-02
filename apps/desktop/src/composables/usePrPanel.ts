@@ -6,11 +6,12 @@
  * PrListSidebar (inside RepoSidebar) and PrDetailView (in <main>)
  * share the same reactive state.
  */
-import { ref, computed, watch, onUnmounted, type Ref } from "vue";
+import { ref, shallowRef, computed, watch, onScopeDispose, type Ref } from "vue";
 import {
   gitFileCount,
   gitRemoteInfo,
   type PullRequest,
+  type PrEdit,
   type PullRequestDetail,
   type CICheck,
   type CIAnnotation,
@@ -33,13 +34,22 @@ import {
   UNSUPPORTED_AUTO_MERGE,
 } from "../utils/backend";
 import { forgeFromRemoteInfo, githubProvider } from "./forge/useForge";
-import { ForgeNotImplementedError, CURSOR_WEB_BASE, forgeSupportsPRs } from "./forge/types";
+import { FORGE_LABELS } from "../utils/forgeNames";
+import { ForgeNotImplementedError, CURSOR_WEB_BASE, forgeSupportsPRs, type ForgeProvider } from "./forge/types";
 import { usePrCache, listKey, detailKey } from "./usePrCache";
 import { whenIdle } from "../utils/idleSchedule";
+import { escapeHtml } from "../utils/escapeHtml";
 import { getPersistedDiffMode, type DiffMode } from "../utils/diffMode";
 import { requireOnline } from "../utils/networkGuard";
 import { formatRelativeAge } from "../utils/relativeTime";
+import { blockedLine } from "../utils/repoBlock";
+import { repoNotOpenedPath } from "../utils/repoRefusal";
+import {
+  isCheckRunning, isCheckBlocking, checkIcon, checksIcon, rollupFromDetailStatus, checksCommitMismatch,
+} from "../utils/ciChecks";
+import { isTyped, useTypedDraft } from "../utils/unsavedWork";
 import { t } from "./useI18n";
+import { useRepoAdmission, type BlockedState } from "./useRepoAdmission";
 import { useReviewIntelligence } from "./useReviewIntelligence";
 import { indexDiffFiles, parseFileDiff, parseUnifiedDiff } from "../utils/unifiedDiff";
 
@@ -50,16 +60,42 @@ import { indexDiffFiles, parseFileDiff, parseUnifiedDiff } from "../utils/unifie
 // (`useReviewIntelligence.ts`, `__tests__/usePrPanel-lazy-diff.test.ts`).
 export { indexDiffFiles, parseFileDiff, parseUnifiedDiff };
 
+/**
+ * The forge of a repository whose remote may not be read: which one it is is
+ * not known, so it has no name and every call fails with `why`, asking nobody.
+ */
+function unknownForge(why: unknown): ForgeProvider {
+  return new Proxy({ name: "unknown" } as ForgeProvider, {
+    get: (target, key) => {
+      if (key in target) return Reflect.get(target, key);
+      if (typeof key !== "string" || key === "then" || key.startsWith("__")) return undefined;
+      return () => Promise.reject(why);
+    },
+  });
+}
+
 export const PR_PANEL_KEY = Symbol("prPanel");
 
-/** Human-facing forge names for "Open on …" / platform labels. */
-const FORGE_LABELS: Record<string, string> = {
-  github: "GitHub",
-  gitlab: "GitLab",
-  bitbucket: "Bitbucket",
-  azure: "Azure DevOps",
-  cursor: "Cursor Origin",
-};
+/** How often the CI tab re-fetches checks while one is still running. */
+export const CHECKS_LIVE_INTERVAL_MS = 15_000;
+/** Failed refreshes in a row after which the CI tab stops polling. */
+export const CHECKS_LIVE_MAX_FAILURES = 3;
+/** After this long following one PR's CI, poll at the slow interval: some
+ *  "queued" checks wait on a person (Azure reviewer policies, GitHub
+ *  environment approvals) and would otherwise be polled every 15 s for good. */
+export const CHECKS_LIVE_SLOW_AFTER_MS = 10 * 60_000;
+export const CHECKS_LIVE_SLOW_INTERVAL_MS = 60_000;
+/** How long the CI tab follows checks of another commit than the head, which
+ *  may never get CI of its own (GitLab `[skip ci]`, a manually queued build). */
+export const OTHER_COMMIT_FOLLOW_MS = 10 * 60_000;
+/** Per (repo, PR, head): when the CI tab first saw checks of another commit
+ *  for that head, and whether the detail was reloaded to settle which side
+ *  lags. Module-level, so re-opening the PR does not restart the window: a
+ *  head that gets no CI (`[skip ci]`) is followed once, not once per visit. */
+const OTHER_COMMIT_SEEN = new Map<string, { since: number; revalidated: boolean }>();
+export function _resetOtherCommitForTesting(): void {
+  OTHER_COMMIT_SEEN.clear();
+}
 
 /**
  * CLI name + install URL per forge, used when `loadPrs()` detects the
@@ -142,6 +178,13 @@ export interface PrPanelOptions {
    * `document.hidden` forever: nothing else ever calls its `resume()`.
    */
   onVisibilityResume?: () => void;
+  /**
+   * Why the repository may not be used for now, `null` when it may: the
+   * background reads then stop, and catch up when it may. Reactive. By default,
+   * as the backend says of `cwd`; a caller whose `cwd` is a worktree says it of
+   * its repository.
+   */
+  blocked?: () => BlockedState | null;
 }
 
 // ─── Parse unified diff (lazy per-file, A1) ────────────────────────────────
@@ -158,14 +201,23 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
   // Disk-persisted SWR cache — paints the list/detail instantly on repo-switch
   // or cold app start, then revalidates in the background. See usePrCache.ts.
   const cache = usePrCache();
+  const { blockOf } = useRepoAdmission();
+  const blocked = opts.blocked ?? (() => blockOf(cwd.value));
 
   // ─── Remote / list ─────────────────────────────────────
   const remote = ref<RemoteInfo | null>(null);
 
-  /** Provider actif dérivé du remote détecté — github par défaut. */
-  const forge = computed(() =>
-    remote.value ? forgeFromRemoteInfo(remote.value) : githubProvider,
-  );
+  /** Why the remote may not be read, when the backend refused the folder. */
+  const remoteRefusal = shallowRef<unknown>(null);
+
+  /** Provider actif dérivé du remote détecté — github par défaut, sauf dossier refusé ou bloqué. */
+  const forge = computed(() => {
+    if (remote.value) return forgeFromRemoteInfo(remote.value);
+    if (remoteRefusal.value !== null) return unknownForge(remoteRefusal.value);
+    const why = blocked();
+    if (why) return unknownForge(new Error(blockedLine(why)));
+    return githubProvider;
+  });
 
   /** Human-facing name of the active forge — used for "Open on …" labels. */
   const forgeLabel = computed(() => FORGE_LABELS[forge.value.name] ?? "Web");
@@ -216,6 +268,10 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
   const showCreateForm = ref(false);
   const newPrTitle = ref("");
   const newPrBody = ref("");
+  /** What the form filled in by itself: the title from the branch, a template, what the AI wrote. */
+  const newPrPrefill = ref({ title: "", body: "" });
+  // The text outlives its form: it is there again when the form reopens.
+  useTypedDraft(() => isTyped(newPrTitle.value, newPrPrefill.value.title) || isTyped(newPrBody.value, newPrPrefill.value.body));
   const newPrBase = ref("");
   const newPrDraft = ref(false);
   const newPrReviewers = ref<string[]>([]);
@@ -339,12 +395,14 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
 
   // ─── Background prefetch (badge path) ───────────────────────────────────
   // Bigger than PAGE_SIZE so the naive offset+limit Rust pagination
-  // (gh_list_prs_inner / rest_list_prs re-fetch offset+limit items from
-  // scratch on every call) issues only a handful of background round trips
+  // (gh_list_prs_inner re-fetches offset+limit items from scratch on every
+  // call; rest_list_prs reads from the page holding the offset) issues only
+  // a handful of background round trips
   // instead of one per 10 PRs.
   const BG_PAGE = 100;
-  // Ceiling on the automatic background drain — matches the dev-server REST
-  // route's existing 3x100-page cap. Beyond this the badge path just has
+  // Ceiling on the automatic background drain (both backends page past 100:
+  // `list_page_plan` in commands/github_api.rs, mirrored by the dev-server).
+  // Beyond this the badge path just has
   // partial coverage for that repo; ensurePrsLoaded() keeps retrying on
   // future calls rather than falsely treating an incomplete list as done.
   const PREFETCH_CEILING = 300;
@@ -390,6 +448,10 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
 
   const commentCount = computed(() => prComments.value.length);
 
+  /** A commit other than the PR's head that some of the CI tab's checks ran
+   *  on (see `checksCommitMismatch`): those say nothing about the head. */
+  const checksOtherCommit = computed(() => checksCommitMismatch(prChecks.value, prDetail.value?.headSha));
+
   const mergeReadiness = computed<{ ready: boolean; reason: string } | null>(() => {
     // A merge conflict blocks the PR on its own, even with no checks/reviews.
     const hasConflict = isMergeConflict(prDetail.value?.mergeable);
@@ -398,16 +460,10 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     // Anything else (success, skipped, neutral, or a completed check with an
     // unrecognised/empty conclusion) is treated as fine — so a passing CI run is
     // never mislabelled as "waiting".
-    const FAILING = ["FAILURE", "FAILED", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "ERROR", "STARTUP_FAILURE"];
-    const PENDING = ["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"];
-    const isBlocking = (c: CICheck) => {
-      const concl = (c.conclusion || "").toUpperCase();
-      if (FAILING.includes(concl)) return true;
-      // Expired build (needs a re-queue) — a pending-style warning, still blocks.
-      if (concl === "EXPIRED") return true;
-      // Still running — no conclusion yet and a pending-looking state.
-      return !concl && PENDING.includes((c.state || "").toUpperCase());
-    };
+    // Expired build (needs a re-queue) — a pending-style warning, still blocks.
+    // Running: the same test as the live CI tab (utils/ciChecks.ts), so the
+    // banner never says "ready" while that tab still follows a check.
+    const isBlocking = isCheckBlocking;
     // Failing / pending checks + branch policies — surfaced by name so
     // forge-specific requirements (e.g. Azure "At least 1 reviewer must approve")
     // read clearly in the banner instead of a generic "checks failing".
@@ -550,14 +606,19 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
   async function loadRemote() {
     // SWR: seed from cache so `forge` resolves on the first paint instead of
     // waiting on `gitRemoteInfo` before `init()` can call `loadPrs()`.
-    const cached = cache.getRemote(cwd.value);
+    const repo = cwd.value;
+    const cached = cache.getRemote(repo);
     if (cached) remote.value = cached.remote;
     try {
-      const fresh = await gitRemoteInfo(cwd.value);
+      const fresh = await gitRemoteInfo(repo);
+      cache.setRemote(repo, fresh);
+      if (cwd.value !== repo) return; // another repository is shown by now
       remote.value = fresh;
-      cache.setRemote(cwd.value, fresh);
-    } catch {
+      remoteRefusal.value = null;
+    } catch (err) {
+      if (cwd.value !== repo) return;
       if (!cached) remote.value = null;
+      remoteRefusal.value = !cached && repoNotOpenedPath(err) !== null ? err : null;
     }
   }
 
@@ -579,8 +640,33 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     }
   }
 
-  async function loadPrs() {
+  /** The latest list read: an older one that ends after it changes nothing. */
+  let _listGen = 0;
+  /** What the last list read failed with, `null` when it did not. */
+  let _listError: unknown = null;
+
+  /** A blocked repository: what is cached of it, under the reason. Asks nothing. */
+  function showBlocked(why: BlockedState) {
+    ++_listGen;
+    remote.value ??= cache.getRemote(cwd.value)?.remote ?? null;
+    prs.value = cache.getList(listKey(cwd.value, filterState.value))?.prs ?? [];
+    hasMore.value = false;
+    loading.value = refreshing.value = false;
+    errorAction.value = null;
+    error.value = blockedLine(why);
+    _listError = new Error(error.value);
+  }
+
+  const loadPrs = () => readList(false);
+
+  /** `remoteRead`: the caller just read the remote, it is not asked again. */
+  async function readList(remoteRead: boolean) {
     if (!cwd.value) return;
+    const why = blocked();
+    if (why) return showBlocked(why);
+    const gen = ++_listGen;
+    const superseded = () => gen !== _listGen;
+    _listError = null;
     // SWR: paint cached PRs immediately, then revalidate in the background.
     // A cache hit means `loading` (cold full-page spinner) stays false and we
     // only flip the subtle `refreshing` flag instead.
@@ -593,7 +679,10 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     // F1 — Mode hors-ligne: short-circuit before the gh subprocess.
     // `gh pr list` itself would hang on DNS / TCP timeout for the user
     // visible duration of the IPC, leaving the panel stuck on a spinner.
-    if (!(await requireOnline("gh pr list"))) {
+    const online = await requireOnline("gh pr list");
+    if (superseded()) return;
+    if (!online) {
+      _listError = "offline";
       // Keep cached data on screen when offline; only wipe when we have none.
       if (!cached) {
         prs.value = [];
@@ -610,12 +699,25 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     // Reset pagination — first page only
     hasMore.value = true;
     try {
-      const page = await forge.value.listPRs(cwd.value, { state: filterState.value, limit: PAGE_SIZE, offset: 0 });
+      const repo = cwd.value;
+      // Refused last time: which forge to ask is still to be read.
+      if (!remoteRead && remoteRefusal.value !== null) {
+        await loadRemote();
+        if (superseded()) return;
+      }
+      const editsSeen = beginRead();
+      const fetched = await readFailsEnd(editsSeen, forge.value.listPRs(cwd.value, { state: filterState.value, limit: PAGE_SIZE, offset: 0 }));
+      // List rows carry the title only.
+      const page = fetched.map((pr) => withEditsSince(repo, pr.number, editsSeen, pr, ["title"]));
+      endRead(editsSeen);
+      if (superseded()) return;
       prs.value = page;
       // If gh returned fewer than asked, there's nothing more to fetch.
       hasMore.value = page.length >= PAGE_SIZE;
       cache.setList(key, page, hasMore.value);
     } catch (err: any) {
+      if (superseded()) return;
+      _listError = err;
       const msg: string = err?.message ?? String(err);
       // §B2 — surface the raw underlying error so users + maintainers can
       // see what `gh` actually returned (auth/scope/remote issue, etc.).
@@ -657,8 +759,10 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
         hasMore.value = false;
       }
     } finally {
-      loading.value = false;
-      refreshing.value = false;
+      if (!superseded()) {
+        loading.value = false;
+        refreshing.value = false;
+      }
     }
   }
 
@@ -670,6 +774,8 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
    */
   const DOCK_PR_COUNT_MIN_GAP_MS = 60_000;
   let _lastDockPrCountAt = 0;
+  /** The count was not asked because the repository is blocked or refused: asked once it is opened. */
+  let _dockCountDue = false;
 
   /**
    * Refresh the dock's PR badge count via a single cheap forge call
@@ -683,6 +789,8 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
    */
   async function refreshDockPrCount(): Promise<boolean> {
     if (!cwd.value) return false;
+    _dockCountDue = blocked() !== null;
+    if (_dockCountDue) return false;
     const repo = cwd.value;
     // Cold badge refresh on a repo with no cached remote yet: `forge`
     // defaults to `githubProvider` until `remote` resolves, so firing here
@@ -691,6 +799,8 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     if (!remote.value) {
       await loadRemote();
       if (cwd.value !== repo) return false; // repo changed while the remote resolved
+      _dockCountDue = remoteRefusal.value !== null;
+      if (_dockCountDue) return false; // no forge to ask
     }
     try {
       const count = await forge.value.getPRCount(repo, "open");
@@ -758,7 +868,12 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     }
     loadingMore.value = true;
     try {
-      const page = await forge.value.listPRs(cwd.value, { state: filterState.value, limit: pageSize, offset: prs.value.length });
+      // #234: a save landing while this page is in flight is laid over it.
+      const repo = cwd.value;
+      const editsSeen = beginRead();
+      const fetched = await readFailsEnd(editsSeen, forge.value.listPRs(cwd.value, { state: filterState.value, limit: pageSize, offset: prs.value.length }));
+      const page = fetched.map((pr) => withEditsSince(repo, pr.number, editsSeen, pr, ["title"]));
+      endRead(editsSeen);
       if (page.length === 0) {
         hasMore.value = false;
       } else {
@@ -817,9 +932,12 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     prAnnotations.value = [];
     annotationsLoaded.value = false;
     checksLoaded.value = false;
+    checksLoading.value = false;
     issueCommentsLoaded.value = false;
+    issueCommentsLoading.value = false;
     fileCountLoaded.value = false;
     prDiffFiles.value = [];
+    diffHeadSha.value = "";
     diffIndex.value = [];
     parsedDiffPaths.clear();
     prComments.value = [];
@@ -876,18 +994,28 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
    * tab's lazy loader (`loadChecks`/`loadIssueComments`/`loadRepoFileCount`)
    * below, cutting the hot-path forge calls from 6 to 3.
    */
-  async function fetchDetailBundle(pr: PullRequest, { silentError }: { silentError: boolean }) {
+  /** The last read of the open PR's detail failed. */
+  let _detailFailed = false;
+  async function fetchDetailBundle(pr: PullRequest, { silentError }: { silentError: boolean }): Promise<boolean> {
     const key = detailKey(cwd.value, pr.number);
+    const repo = cwd.value;
+    const gen = ++_detailGen;
+    const editsSeen = beginRead();
+    _lastDetailFetch = { number: pr.number, at: Date.now() };
     detailError.value = null;
+    _detailFailed = false;
     try {
       const [detail, comments, reviews] = await Promise.all([
         forge.value.getPR(cwd.value, pr.number),
         forge.value.listComments(cwd.value, pr.number).catch(() => [] as PrReviewComment[]),
         forge.value.listReviews(cwd.value, pr.number).catch(() => [] as PrReview[]),
       ]);
-      // Ignore a stale response if the user moved on to another PR meanwhile.
-      if (selectedPr.value?.number !== pr.number) return;
-      prDetail.value = detail;
+      // Ignore a stale response if the user moved on to another PR, or to
+      // another repository (same PR number there), meanwhile; or if a later
+      // fetch started since (two can overlap: an older answer landing last
+      // would move the head backwards, which reads as another push).
+      if (selectedPr.value?.number !== pr.number || cwd.value !== repo || gen !== _detailGen) return true;
+      prDetail.value = withEditsSince(repo, pr.number, editsSeen, detail);
       prComments.value = comments;
       prReviews.value = reviews;
 
@@ -898,14 +1026,19 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
         prDetail.value.comments = 0;
       }
 
-      cache.setDetail(key, { detail, comments, reviews, checks: prChecks.value, issueComments: prIssueComments.value });
+      cache.setDetail(key, { detail: prDetail.value!, comments, reviews, checks: prChecks.value, issueComments: prIssueComments.value });
+      syncListRollup(pr.number, detail.checksStatus);
     } catch (err: any) {
+      if (gen === _detailGen && cwd.value === repo) _detailFailed = true;
       // Keep the cached bundle on screen if revalidation failed.
       if (!silentError) detailError.value = err.message;
+      return false;
     } finally {
       detailLoading.value = false;
       detailRefreshing.value = false;
+      endRead(editsSeen);
     }
+    return true;
   }
 
   // ─── Lazy detail loaders (A3) — one flight per PR, fired by the tab
@@ -919,30 +1052,365 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
 
   async function loadChecks() {
     if (!selectedPr.value || checksLoaded.value || checksLoading.value) return;
+    const number = selectedPr.value.number;
+    const repo = cwd.value;
+    const current = () => selectedPr.value?.number === number && cwd.value === repo;
+    // A PR reopened from the cache shows the checks it had then: if they were
+    // running and have finished since, revalidate once, like refreshChecks.
+    const wasRunning = checksRunning.value;
+    const gen = ++_checksGen; // a refresh started before this load must not overwrite it
     checksLoading.value = true;
     try {
-      prChecks.value = await forge.value.getCIChecks(cwd.value, selectedPr.value.number);
-      checksLoaded.value = true;
-      persistDetailCache();
-    } catch {
-      checksLoaded.value = true; // non-fatal — checks tab simply stays empty
+      const asked = Date.now();
+      const checks = await forge.value.getCIChecks(repo, number);
+      // Stale response: the user moved to another PR — don't write PR A's
+      // checks into PR B's refs (or cache key via persistDetailCache). Or a
+      // push came in meanwhile: this answer is the old head's, and the
+      // refetch below (_refetchAfterLoad) brings the new one.
+      if (!current() || gen !== _checksGen) return;
+      applyChecks(number, checks, wasRunning, asked);
+    } catch (err) {
+      // Non-fatal: the tab stays empty, or keeps a cached running list, which
+      // live polling then retries. A forge without CI checks has none to show.
+      // An answer from before a push doesn't count: the refetch decides.
+      if (current() && gen === _checksGen && err instanceof ForgeNotImplementedError) {
+        checksLoaded.value = true;
+      } else if (current() && gen === _checksGen) {
+        checksLoaded.value = true;
+        // With a cached list on screen, live polling retries it and flags an
+        // error only at the limit (refreshChecks); with nothing to show, say so.
+        if (prChecks.value.length === 0) checksError.value = true;
+        _checksFailures++;
+      }
     } finally {
-      checksLoading.value = false;
+      // `resetDetail()` already cleared the flag for the new PR, whose own
+      // flight may now be in progress — leave it alone.
+      if (current()) {
+        checksLoading.value = false;
+        // A push came in while this load was in flight: fetch the new head's.
+        if (_refetchAfterLoad) {
+          _refetchAfterLoad = false;
+          retryChecksLive();
+        }
+      }
     }
   }
 
+  // ─── Live CI (Checks tab) ───────────────────────────────
+  // While the Checks tab is shown, the window is visible and a check is still
+  // running (or a push was just seen and its checks may not be registered
+  // yet), re-fetch the checks every CHECKS_LIVE_INTERVAL_MS, then every
+  // CHECKS_LIVE_SLOW_INTERVAL_MS once that has gone on for
+  // CHECKS_LIVE_SLOW_AFTER_MS. A chained timeout, not an interval: a slow forge
+  // never stacks requests. Nothing runs once every check has finished (perf
+  // rules, apps/desktop/CLAUDE.md), and nothing after CHECKS_LIVE_MAX_FAILURES
+  // failed fetches in a row (offline, expired token): re-opening the tab or
+  // the window tries again. The backends report a failed fetch as an error
+  // and "no checks" as an empty list, so an empty list is always applied.
+  let _checksLiveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Refresh in flight, as "<repo>#<PR>:<generation>": PR A's request never
+   *  blocks B (in this repo or another), nor an old head's the new head's. */
+  let _checksRefreshing: string | null = null;
+  let _checksFailures = 0;
+  /** Bumped by loadChecks and by a push: an answer from before is stale. */
+  let _checksGen = 0;
+  /** Last fetch of the open PR's checks (reset when the PR changes). */
+  let _lastChecksFetch = 0;
+  /** When live polling started; reset whenever it stops (CI finished, another
+   *  tab or PR, window hidden), so only continuous following slows it down. */
+  let _checksLiveSince = 0;
+  /** A push was seen while loadChecks was in flight: fetch again after it. */
+  let _refetchAfterLoad = false;
+  /** Start of the last detail fetch, for which PR. */
+  let _lastDetailFetch: { number: number; at: number } = { number: -1, at: 0 };
+  let _detailGen = 0;
+
+  // #234 — edits written by `updatePr`, so a read started before one cannot
+  // put the old title or body back when it lands after it. Each edit takes
+  // the next sequence number; a read notes the number current when it
+  // starts and lays every later edit of its PR over what it got. A read
+  // started after an edit is the forge's own answer and is taken as is.
+  let _editSeq = 0;
+  const _prEdits = new Map<string, { seq: number; edit: PrEdit }[]>();
+  const editKey = (repo: string, number: number) => `${repo}#${number}`;
+  function withEditsSince<T extends { title?: string; body?: string }>(
+    repo: string,
+    number: number,
+    since: number,
+    value: T,
+    only?: (keyof PrEdit)[],
+  ): T {
+    const edits = _prEdits.get(editKey(repo, number));
+    if (!edits) return value;
+    let out = value;
+    for (const e of edits) {
+      if (e.seq <= since) continue;
+      const edit = only
+        ? Object.fromEntries(Object.entries(e.edit).filter(([k]) => (only as string[]).includes(k)))
+        : e.edit;
+      out = { ...out, ...edit };
+    }
+    return out;
+  }
+  // Reads in flight, by the edit sequence they started at: edits no read
+  // can still need (at or below the oldest one, or all once none runs) are
+  // dropped, so `_prEdits` does not grow for the panel's life.
+  const _readsSeen = new Map<number, number>();
+  function beginRead(): number {
+    const seen = _editSeq;
+    _readsSeen.set(seen, (_readsSeen.get(seen) ?? 0) + 1);
+    return seen;
+  }
+  function endRead(seen: number): void {
+    const left = (_readsSeen.get(seen) ?? 1) - 1;
+    if (left <= 0) _readsSeen.delete(seen);
+    else _readsSeen.set(seen, left);
+    const floor = _readsSeen.size ? Math.min(..._readsSeen.keys()) : _editSeq;
+    for (const [k, list] of _prEdits) {
+      const kept = list.filter((e) => e.seq > floor);
+      if (kept.length) _prEdits.set(k, kept);
+      else _prEdits.delete(k);
+    }
+  }
+  /** `p`, ending the read when it fails (a read that lands ends it itself, once its edits are laid over). */
+  function readFailsEnd<T>(seen: number, p: Promise<T>): Promise<T> {
+    return p.catch((e) => {
+      endRead(seen);
+      throw e;
+    });
+  }
+  /** A detail fetch started this close before the checks request (or after it)
+   *  sees the same CI state: no need for another when the checks finish. */
+  const DETAIL_FRESH_MS = 2_000;
+  let _disposed = false;
+  /** The last load of the checks failed: the tab says so, and re-opening it
+   *  retries (an empty tab would otherwise read as "no CI"). */
+  const checksError = ref(false);
+  /** Whether the PR detail view is on screen (PrDetailView mounted). The panel
+   *  is an app-wide singleton: leaving the PR view keeps a PR selected, and
+   *  the CI tab must not be polled for a view nobody sees. */
+  const detailVisible = ref(false);
+  function setDetailVisible(visible: boolean) {
+    detailVisible.value = visible;
+  }
+  const checksRunning = computed(() => prChecks.value.some(isCheckRunning));
+
+  /** Show a fetched list. When the last running check finished, revalidate. */
+  function applyChecks(number: number, checks: CICheck[], wasRunning: boolean, asked: number) {
+    _checksFailures = 0;
+    _lastChecksFetch = Date.now();
+    checksError.value = false;
+    checksLoaded.value = true;
+    // Polls mostly bring the same list: don't re-serialize the cache for it.
+    if (JSON.stringify(checks) !== JSON.stringify(prChecks.value)) {
+      prChecks.value = checks;
+      persistDetailCache();
+    }
+    // Both may reload the detail: one reload serves both.
+    const reloading = onChecksOtherCommit();
+    if (wasRunning && !checksRunning.value && !reloading) onChecksFinished(number, asked);
+  }
+
+  /** Some checks ran on a commit that is not the head the detail shows. Either
+   *  the checks lag (GitLab, Azure: the CI tab follows them, for
+   *  OTHER_COMMIT_FOLLOW_MS at most, since the head may get no CI at all) or
+   *  the detail does (a push it has not seen: the backends that read the PR's
+   *  head themselves are always on the latest). Revalidate the detail once
+   *  per such commit, to settle which, even right after a detail fetch (that
+   *  one may predate the push); a failed revalidation is retried at the next
+   *  fetch. One window and one revalidation per head (OTHER_COMMIT_SEEN), not
+   *  per other commit: a list on two older commits (Azure) changes which it
+   *  names as they catch up. True when a revalidation was started here. */
+  function otherCommitKey(): string | null {
+    const d = prDetail.value;
+    return d?.headSha ? `${cwd.value}#${d.number}@${d.headSha}` : null;
+  }
+  function onChecksOtherCommit(): boolean {
+    const key = otherCommitKey();
+    if (!checksOtherCommit.value || !key) return false;
+    let seen = OTHER_COMMIT_SEEN.get(key);
+    if (!seen) {
+      seen = { since: Date.now(), revalidated: false };
+      OTHER_COMMIT_SEEN.set(key, seen);
+    }
+    if (seen.revalidated) return false;
+    seen.revalidated = true;
+    const started = seen;
+    void revalidateOpenDetail().then((ok) => {
+      if (!ok) started.revalidated = false;
+    });
+    return true;
+  }
+
+  /** Whether the CI tab still follows a list with another commit's checks. */
+  function followingOtherCommit(): boolean {
+    const key = otherCommitKey();
+    if (!checksOtherCommit.value || !key) return false;
+    const seen = OTHER_COMMIT_SEEN.get(key);
+    return !seen || Date.now() - seen.since < OTHER_COMMIT_FOLLOW_MS;
+  }
+
+  /** Re-fetch the open PR's checks in the background, keeping the current list
+   *  on error. */
+  async function refreshChecks() {
+    if (!selectedPr.value || checksLoading.value) return;
+    const number = selectedPr.value.number;
+    const gen = _checksGen;
+    const repo = cwd.value;
+    const key = `${repo}#${number}:${gen}`;
+    if (_checksRefreshing === key) return;
+    const wasRunning = checksRunning.value;
+    const current = () =>
+      selectedPr.value?.number === number && gen === _checksGen && cwd.value === repo;
+    _checksRefreshing = key;
+    try {
+      const asked = Date.now();
+      const checks = await forge.value.getCIChecks(repo, number);
+      if (current()) applyChecks(number, checks, wasRunning, asked);
+    } catch {
+      // Keep the list on screen; the next tick retries, up to the limit,
+      // where the tab says it stopped updating.
+      if (current() && ++_checksFailures >= CHECKS_LIVE_MAX_FAILURES) checksError.value = true;
+    } finally {
+      if (_checksRefreshing === key) _checksRefreshing = null;
+    }
+  }
+
+  /** The last running check finished: revalidate the detail once, so
+   *  mergeability, the Merge button and the list dot (syncListRollup) follow.
+   *  Skipped when a detail fetch started around the checks request: it reads
+   *  the same CI state. */
+  function onChecksFinished(number: number, asked: number) {
+    const d = _lastDetailFetch;
+    if (d.number !== number || d.at < asked - DETAIL_FRESH_MS) void revalidateOpenDetail();
+  }
+
+  /** Set PR `number`'s list dot from the backend's own rollup (its detail's
+   *  `checksStatus`), in the list and in the caches it is repainted from.
+   *  Gitea's list has no dots: left alone. */
+  function syncListRollup(number: number, checksStatus: string) {
+    if (forge.value.name === "gitea") return;
+    // "" is both "no CI" and, on several backends, "the rollup fetch failed":
+    // never clear a dot from it; a list reload settles it.
+    const rollup = rollupFromDetailStatus(checksStatus);
+    if (!rollup) return;
+    const patch = (list: PullRequest[]) =>
+      list.map((pr) => (pr.number === number && pr.checksRollup !== rollup ? { ...pr, checksRollup: rollup } : pr));
+    if (prs.value.some((pr) => pr.number === number && pr.checksRollup !== rollup)) prs.value = patch(prs.value);
+    const memo = PR_LIST_CACHE.get(cwd.value);
+    if (memo) memo.prs = patch(memo.prs);
+    cache.patchListRow(cwd.value, number, { checksRollup: rollup });
+  }
+
+  /** A fresh attempt (tab or window re-opened, a push) after giving up. */
+  function retryChecksLive() {
+    _checksFailures = 0;
+    void refreshChecks().then(scheduleChecksLive);
+  }
+
+  /** Catch up when the last fetch is a full interval old, or after giving up;
+   *  otherwise just resume the cadence. Tab switches and window returns. */
+  function resumeChecksLive() {
+    const stale = Date.now() - _lastChecksFetch >= CHECKS_LIVE_INTERVAL_MS;
+    if (stale || _checksFailures >= CHECKS_LIVE_MAX_FAILURES) retryChecksLive();
+    else scheduleChecksLive();
+  }
+
+  /** Whether coming back (window, detail view) should resume live checks:
+   *  the CI tab with something to follow or retry. */
+  function liveResumeWanted(): boolean {
+    // Another commit's checks past the follow window: coming back fetches once.
+    return detailTab.value === "checks" && checksLoaded.value
+      && (checksLiveWanted() || checksError.value || checksOtherCommit.value !== null);
+  }
+
+  /** Whether the CI tab should follow the checks right now: a check runs, or
+   *  some are another commit's and the head's may still come. */
+  const checksLiveWanted = () => checksRunning.value || followingOtherCommit();
+
+  function stopChecksLive() {
+    if (_checksLiveTimer) {
+      clearTimeout(_checksLiveTimer);
+      _checksLiveTimer = null;
+    }
+  }
+
+  function scheduleChecksLive() {
+    stopChecksLive();
+    if (_disposed || _checksFailures >= CHECKS_LIVE_MAX_FAILURES) return;
+    const hidden = typeof document !== "undefined" && document.hidden;
+    const visible = detailVisible.value && !hidden && !blocked() && !!selectedPr.value;
+    if (!visible || detailTab.value !== "checks" || !checksLiveWanted()) {
+      _checksLiveSince = 0;
+      return;
+    }
+    if (!_checksLiveSince) _checksLiveSince = Date.now();
+    const slow = Date.now() - _checksLiveSince >= CHECKS_LIVE_SLOW_AFTER_MS;
+    _checksLiveTimer = setTimeout(async () => {
+      _checksLiveTimer = null;
+      await refreshChecks();
+      scheduleChecksLive();
+    }, slow ? CHECKS_LIVE_SLOW_INTERVAL_MS : CHECKS_LIVE_INTERVAL_MS);
+  }
+
+  // The detail view coming back on screen: catch up like a tab switch.
+  watch(detailVisible, (visible) => {
+    if (!visible) stopChecksLive();
+    else if (liveResumeWanted()) resumeChecksLive();
+  });
+
+  watch(
+    [detailTab, () => selectedPr.value?.number, checksRunning, checksOtherCommit],
+    ([, number], [, prevNumber]) => {
+      if (number !== prevNumber) {
+        _checksFailures = 0;
+        _lastChecksFetch = 0;
+        _checksLiveSince = 0;
+        _refetchAfterLoad = false;
+        checksError.value = false;
+      }
+      scheduleChecksLive();
+    },
+  );
+
+  // A push moves the PR's head: the checks shown belong to the old commit, and
+  // the merge banner reads them. Fetch them again once, on any tab; the CI tab
+  // then follows them as usual, and keeps following a list that is still the
+  // old commit's (checksOtherCommit) until the new one's comes.
+  watch(
+    [() => prDetail.value?.number, () => prDetail.value?.headSha],
+    ([number, sha], [prevNumber, prevSha]) => {
+      if (!sha || !prevSha || number !== prevNumber || sha === prevSha) return;
+      _checksLiveSince = 0;
+      // The detail is the fresh side here: a list still the old head's needs
+      // no detail reload to settle which lags; its follow window starts now.
+      OTHER_COMMIT_SEEN.set(`${cwd.value}#${number}@${sha}`, { since: Date.now(), revalidated: true });
+      // A list already the new head's (GitHub: its backend read the head, and
+      // the checks revealed the push) has nothing to refetch.
+      if (prChecks.value.length > 0 && prChecks.value.every((c) => c.commitSha === sha)) return;
+      _checksGen++;
+      if (checksLoading.value) _refetchAfterLoad = true;
+      else if (checksLoaded.value || prChecks.value.length > 0) retryChecksLive();
+      // Nothing loaded nor cached: the next visit of the CI or Diff tab loads them.
+    },
+  );
+
   async function loadIssueComments() {
     if (!selectedPr.value || issueCommentsLoaded.value || issueCommentsLoading.value) return;
+    const number = selectedPr.value.number;
+    const current = () => selectedPr.value?.number === number;
     issueCommentsLoading.value = true;
     try {
-      prIssueComments.value =
-        (await forge.value.listIssueComments?.(cwd.value, selectedPr.value.number)) ?? [];
+      const comments = (await forge.value.listIssueComments?.(cwd.value, number)) ?? [];
+      // Same stale-response guard as `loadChecks` / `fetchDetailBundle`.
+      if (!current()) return;
+      prIssueComments.value = comments;
       issueCommentsLoaded.value = true;
       persistDetailCache();
     } catch {
-      issueCommentsLoaded.value = true;
+      if (current()) issueCommentsLoaded.value = true;
     } finally {
-      issueCommentsLoading.value = false;
+      if (current()) issueCommentsLoading.value = false;
     }
   }
 
@@ -959,12 +1427,12 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     }
   }
 
-  /** Re-fetch the currently open detail bundle in the background (poll-driven). */
-  async function revalidateOpenDetail() {
+  /** Re-fetch the open PR's detail in the background. False when it failed. */
+  async function revalidateOpenDetail(): Promise<boolean> {
     const pr = selectedPr.value;
-    if (!pr) return;
+    if (!pr) return false;
     detailRefreshing.value = true;
-    await fetchDetailBundle(pr, { silentError: true });
+    return fetchDetailBundle(pr, { silentError: true });
   }
 
   /** Write the current detail refs back to the SWR cache (write-through after
@@ -988,11 +1456,27 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     } catch { /* silent */ }
   }
 
+  /** The head commit the shown diff was loaded at ("" when unknown). */
+  const diffHeadSha = ref("");
+  /**
+   * The head to link the diff's lines at: the detail's, only while it is the
+   * one the diff was loaded at. After a push the detail moves on before the
+   * diff is reloaded, and its line numbers would point at other code.
+   */
+  const permalinkHeadSha = computed(() => {
+    const head = prDetail.value?.headSha;
+    return head && head === diffHeadSha.value ? head : null;
+  });
+
   async function loadDiff() {
     if (!selectedPr.value || prDiffFiles.value.length) return;
     detailLoading.value = true;
+    // The head the diff is read at (as far as the detail knows): line numbers
+    // in it are that commit's (#301 permalinks).
+    const head = prDetail.value?.headSha ?? "";
     try {
       const raw = await forge.value.getPRDiff(cwd.value, selectedPr.value.number);
+      diffHeadSha.value = head;
       // A1: index only (cheap) — shells render the file sidebar instantly.
       // Hunks are parsed lazily, per file, by `ensureFileParsed`.
       diffIndex.value = indexDiffFiles(raw);
@@ -1066,7 +1550,10 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     cwd, selectedPr, prDetail, detailTab, loadDiff, diffIndex, annotationsByFile,
   });
 
-  watch(detailTab, async (tab) => {
+  // Keyed on the PR too: `resetDetail()` forces the tab back to "info", so
+  // opening a PR while already on "info" would never change `detailTab` and
+  // the info tab's lazy loaders (issue comments, summary) would never fire.
+  watch([detailTab, () => selectedPr.value?.number], async ([tab]) => {
     if (tab === "diff") {
       loadDiff();
       loadAnnotations();
@@ -1074,7 +1561,14 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     }
     if (tab === "checks") {
       loadAnnotations();
-      loadChecks();
+      // Already loaded: re-fetch only if a check was still running, or some
+      // were another commit's (a finished list of the head's doesn't change,
+      // A3); not loaded yet: the lazy first load.
+      if (checksLoaded.value) {
+        if (liveResumeWanted()) resumeChecksLive();
+      } else {
+        loadChecks();
+      }
     }
     if (tab === "info") {
       loadIssueComments();
@@ -1100,6 +1594,17 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     selectedPr.value = null;
     prs.value = [];
     remote.value = cache.getRemote(newCwd)?.remote ?? null;
+    remoteRefusal.value = null;
+    // What was read, or still to read again, in the old repo is not the new one's.
+    ++_listGen;
+    loading.value = false;
+    refreshing.value = false;
+    _listError = null;
+    _detailFailed = false;
+    _initDue = false;
+    _readAgain = false;
+    _dockCountDue = false;
+    _ensureDue = false;
     _prsEnsured = false;
     _lastFreshnessCheck = 0;
     ++_prPrefetchToken; // invalidate any in-flight background prefetch for the old repo
@@ -1111,11 +1616,13 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
   });
 
   // ─── PR actions ─────────────────────────────────────────
-  async function createPr() {
-    if (!cwd.value || !newPrTitle.value.trim()) return;
+  /** True once the pull request exists, whatever reading the list again says. */
+  async function createPr(): Promise<boolean> {
+    let created = false;
+    if (!cwd.value || !newPrTitle.value.trim()) return false;
     if (!(await requireOnline("gh pr create"))) {
       error.value = t("connectivity.offline.disabledOp");
-      return;
+      return false;
     }
     isCreating.value = true;
     error.value = null;
@@ -1131,6 +1638,7 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
         draft: newPrDraft.value,
         reviewers: newPrReviewers.value.slice(),
       });
+      created = true;
       success.value = t("pr.success.prCreated", pr.number);
       showCreateForm.value = false;
       newPrTitle.value = ""; newPrBody.value = ""; newPrDraft.value = false;
@@ -1141,6 +1649,7 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
       await loadPrs();
     } catch (err: any) { error.value = err.message; }
     finally { isCreating.value = false; }
+    return created;
   }
 
   async function checkoutPr(pr: PullRequest) {
@@ -1181,6 +1690,46 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
       // ForgeNotImplementedError (e.g. Bitbucket) — don't surface as an error.
       if (err.message?.includes("ForgeNotImplementedError") || err.message?.includes("deferred")) return;
       error.value = err.message;
+    }
+  }
+
+  /** True when the active forge can edit a PR's title and description. */
+  const forgeSupportsEdit = computed(() => typeof forge.value.updatePR === "function");
+
+  /**
+   * Edit a PR's title and/or description on the forge. Returns whether it was
+   * written so the caller can keep its editor open on failure. On success the
+   * open detail and the list row are patched in place — no refetch, the forge
+   * just stored what we sent.
+   */
+  async function updatePr(number: number, edit: PrEdit): Promise<boolean> {
+    if (!forge.value.updatePR) return false;
+    if (!(await requireOnline("pr edit"))) {
+      error.value = t("connectivity.offline.disabledOp");
+      return false;
+    }
+    try {
+      const repo = cwd.value;
+      await forge.value.updatePR(cwd.value, number, edit);
+      const k = editKey(repo, number);
+      _prEdits.set(k, [...(_prEdits.get(k) ?? []), { seq: ++_editSeq, edit: { ...edit } }]);
+      if (prDetail.value?.number === number) {
+        prDetail.value = { ...prDetail.value, ...edit };
+        persistDetailCache();
+      }
+      if (edit.title !== undefined) {
+        const title = edit.title;
+        prs.value = prs.value.map((pr) => (pr.number === number ? { ...pr, title } : pr));
+        if (selectedPr.value?.number === number) selectedPr.value = { ...selectedPr.value, title };
+        // Lists are cached with titles in them; drop them so the next load is fresh.
+        cache.invalidateLists(cwd.value);
+        PR_LIST_CACHE.delete(cwd.value);
+      }
+      success.value = t("pr.success.prUpdated", number);
+      return true;
+    } catch (err: any) {
+      error.value = err.message;
+      return false;
     }
   }
 
@@ -1251,12 +1800,19 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     } catch (err: any) { error.value = err.message; }
   }
 
-  async function handleReplyComment(inReplyToId: number, body: string) {
-    if (!selectedPr.value) return;
+  /** Resolves `true` once the reply is posted and appended, `false` on
+   *  failure (surfaced via `error`) — lets the caller keep the draft. The
+   *  reply inherits its parent's thread state, so no refetch is needed. */
+  async function handleReplyComment(inReplyToId: number, body: string): Promise<boolean> {
+    if (!selectedPr.value) return false;
     try {
-      await forge.value.createComment(cwd.value, selectedPr.value.number, { body, in_reply_to_id: inReplyToId });
-      await refreshComments();
-    } catch (err: any) { error.value = err.message; }
+      const reply = await forge.value.createComment(cwd.value, selectedPr.value.number, { body, in_reply_to_id: inReplyToId });
+      const parent = prComments.value.find((c) => c.id === inReplyToId);
+      prComments.value = [...prComments.value, { ...reply, thread_id: parent?.thread_id, resolved: parent?.resolved }];
+      if (prDetail.value) prDetail.value.reviewComments++;
+      persistDetailCache();
+      return true;
+    } catch (err: any) { error.value = err.message; return false; }
   }
 
   /** True when the active forge supports editing a review comment (F2) — the
@@ -1271,22 +1827,26 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
    *  unsupported rather than surfaced as an error banner. `forgeSupports*`
    *  hides the action before this can even be called, so this guard is
    *  defense-in-depth, not the primary UX. */
-  async function handleEditComment(id: number, body: string) {
+  async function handleEditComment(id: number, body: string): Promise<boolean> {
     try {
-      await forge.value.updateComment(cwd.value, id, body);
+      await forge.value.updateComment(cwd.value, id, body, selectedPr.value?.number);
       const idx = prComments.value.findIndex((c) => c.id === id);
       if (idx !== -1) prComments.value[idx] = { ...prComments.value[idx], body, updated_at: new Date().toISOString() };
       persistDetailCache();
+      return true;
     } catch (err: any) {
-      if (err instanceof ForgeNotImplementedError) return;
-      error.value = err.message;
+      if (!(err instanceof ForgeNotImplementedError)) error.value = err.message;
+      return false;
     }
   }
 
   async function handleDeleteComment(id: number) {
     try {
-      await forge.value.deleteComment(cwd.value, id);
-      prComments.value = prComments.value.filter((c) => c.id !== id && c.in_reply_to_id !== id);
+      await forge.value.deleteComment(cwd.value, id, selectedPr.value?.number);
+      // Only the comment itself: deleting a thread's root leaves its replies
+      // on the forge, where they show as top-level comments after a refetch
+      // (`nestReplies` keeps a reply whose root is gone top-level).
+      prComments.value = prComments.value.filter((c) => c.id !== id);
       if (prDetail.value && prDetail.value.reviewComments > 0) prDetail.value.reviewComments--;
       persistDetailCache();
     } catch (err: any) {
@@ -1376,17 +1936,44 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     }
   }
 
+  /** True when the active forge can resolve review threads. */
+  const forgeSupportsResolveThread = computed(() => typeof forge.value.setThreadResolved === "function");
+
+  /** Resolve / unresolve the review thread opened by `root` ("Resolve
+   *  conversation"). Every comment of the thread is updated in place, so the
+   *  timeline reflects it without refetching. Same unsupported-is-silent
+   *  contract as `handleDismissReview`. */
+  async function handleSetThreadResolved(root: PrReviewComment, resolved: boolean) {
+    const threadId = root.thread_id;
+    if (!forge.value.setThreadResolved || !threadId) return;
+    try {
+      await forge.value.setThreadResolved(cwd.value, threadId, resolved);
+      prComments.value = prComments.value.map((c) =>
+        c.thread_id === threadId ? { ...c, resolved } : c,
+      );
+      persistDetailCache();
+    } catch (err: any) {
+      if (err instanceof ForgeNotImplementedError) return;
+      error.value = err.message;
+    }
+  }
+
   /** Request reviewers on the open PR (B4). Same unsupported-is-silent
    *  contract as `handleDismissReview`. */
   async function handleRequestReviewers(logins: string[]) {
     if (!selectedPr.value || !forge.value.requestReviewers || !logins.length) return;
     try {
       await forge.value.requestReviewers(cwd.value, selectedPr.value.number, logins);
-      const detail = await forge.value.getPR(cwd.value, selectedPr.value.number).catch(() => null);
-      if (detail) {
-        prDetail.value = detail;
+      const repo = cwd.value;
+      const number = selectedPr.value.number;
+      const editsSeen = beginRead();
+      const detail = await forge.value.getPR(repo, number).catch(() => null);
+      // #234: a title or description saved meanwhile is laid over it.
+      if (detail && selectedPr.value?.number === number && cwd.value === repo) {
+        prDetail.value = withEditsSince(repo, number, editsSeen, detail);
         persistDetailCache();
       }
+      endRead(editsSeen);
       success.value = t("pr.reviews.reviewersRequested");
     } catch (err: any) {
       if (err instanceof ForgeNotImplementedError) return;
@@ -1429,24 +2016,6 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     return formatRelativeAge(dateStr, t);
   }
 
-  function checkIcon(c: CICheck): string {
-    const s = (c.conclusion || c.state || "").toUpperCase();
-    if (s === "SUCCESS") return "✅";
-    if (["FAILURE", "ERROR", "CANCELLED"].includes(s)) return "❌";
-    if (s === "EXPIRED") return "⚠️";
-    if (["PENDING", "IN_PROGRESS", "QUEUED"].includes(s)) return "⏳";
-    if (s === "SKIPPED") return "⏭️";
-    return "❓";
-  }
-
-  function checksIcon(status: string): string {
-    const s = status.toUpperCase();
-    if (s === "SUCCESS" || s === "PASS") return "✅";
-    if (["FAILURE", "FAIL", "ERROR"].includes(s)) return "❌";
-    if (s === "PENDING") return "⏳";
-    return "";
-  }
-
   function mergeableIcon(s: string) {
     switch (s.toUpperCase()) {
       case "MERGEABLE": return "✅";
@@ -1456,8 +2025,7 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
   }
 
   function renderBody(body: string): string {
-    return body
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    return escapeHtml(body)
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
       .replace(/`(.+?)`/g, '<code class="pr-code">$1</code>')
       .replace(/\n/g, "<br />");
@@ -1489,14 +2057,41 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
   let _pollTimer: ReturnType<typeof setInterval> | null = null;
   let _lastPoll = 0;
   let _visibilityHandler: (() => void) | null = null;
+  /** The window came back while the repository was blocked: caught up with when it no longer is. */
+  let _returnMissed = false;
+  /** `init()` found the repository blocked or refused: all of it is still to be done. */
+  let _initDue = false;
+  /** The repository was opened after a failed read: the next tick reads again what failed. */
+  let _readAgain = false;
+  /** `ensurePrsLoaded()` found the repository blocked: asked again once it is opened. */
+  let _ensureDue = false;
 
-  function pollTick() {
+  async function pollTick() {
     if (typeof document !== "undefined" && document.hidden) return;
-    if (!cwd.value) return;
+    if (!cwd.value || blocked()) return;
     _lastPoll = Date.now();
+    const repo = cwd.value;
+    const listToo = _readAgain && _listError !== null;
+    const initToo = _readAgain && _initDue;
+    _readAgain = false;
+    if (initToo) await init();
+    else if (remoteRefusal.value !== null) await loadRemote();
+    if (cwd.value !== repo) return;
     // Revalidate whichever view is active — the open detail, else the list.
     if (selectedPr.value) void revalidateOpenDetail();
-    else void loadPrs();
+    if (!initToo && (listToo || !selectedPr.value)) void readList(true);
+  }
+
+  /** Only a panel in use reads again by itself: one never opened reads nothing. */
+  const inUse = () => panelMounted.value || selectedPr.value !== null;
+
+  /** One after the other: the first one reads the remote, the next ones do not ask for it again. */
+  async function catchUpReads(poll: boolean, dockCount: boolean) {
+    const repo = cwd.value;
+    if (poll) await pollTick();
+    if (cwd.value !== repo) return;
+    if (_ensureDue && !inUse()) await ensurePrsLoaded();
+    if (cwd.value === repo && dockCount) await refreshDockPrCountThrottled();
   }
 
   function startPoll() {
@@ -1511,14 +2106,24 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     }
   }
 
-  function handleVisibilityChange() {
+  /** `catchUp`: read again what a long absence left stale (not for a repository just shown, which is being read). */
+  function handleVisibilityChange(catchUp = true) {
     if (document.hidden) {
       stopPoll();
+      stopChecksLive();
+    } else if (blocked()) {
+      _returnMissed = true;
     } else {
+      _returnMissed = false;
       startPoll();
+      // Live CI: catch up on return if the last fetch is a full interval old,
+      // then resume the 15 s cadence. A brief alt-tab costs no extra call.
+      if (detailVisible.value && liveResumeWanted()) {
+        resumeChecksLive();
+      }
       // Catch up immediately if a full interval elapsed while hidden, but don't
       // refetch on every brief alt-tab.
-      if (Date.now() - _lastPoll >= REVALIDATE_INTERVAL_MS) pollTick();
+      const poll = catchUp && (_readAgain || Date.now() - _lastPoll >= REVALIDATE_INTERVAL_MS);
       // C3 — resume the pre-review queue (reuses this listener rather than
       // adding a second `visibilitychange` handler).
       intel.resumePreReviewQueue();
@@ -1529,27 +2134,59 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
       // is hidden (App.vue's `refs` handler), so a ref that moved in the
       // background left the count stale with nothing to correct it. Throttled,
       // so a brief alt-tab costs nothing.
-      void refreshDockPrCountThrottled();
+      void catchUpReads(poll, true);
     }
   }
 
+  watch([cwd, blocked], ([repo, now], [previous]) => {
+    if (now) {
+      if (_initDue) showBlocked(now);
+      return stopChecksLive();
+    }
+    // Another repository is shown: the watcher above reads it, nothing in it was missed.
+    const opened = repo === previous;
+    if (opened && inUse() && (_initDue || _detailFailed || _listError !== null)) _readAgain = true;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (_returnMissed) return handleVisibilityChange(opened);
+    if (!opened) return;
+    if (detailVisible.value && liveResumeWanted()) resumeChecksLive();
+    const poll = _readAgain || (_pollTimer !== null && Date.now() - _lastPoll >= REVALIDATE_INTERVAL_MS);
+    void catchUpReads(poll, _dockCountDue);
+  });
+
   if (typeof document !== "undefined") {
-    _visibilityHandler = handleVisibilityChange;
+    _visibilityHandler = () => handleVisibilityChange();
     document.addEventListener("visibilitychange", _visibilityHandler);
   }
 
-  onUnmounted(() => {
+  // onScopeDispose, not onUnmounted: same moment in a component, and it also
+  // runs when a test's effect scope stops.
+  onScopeDispose(() => {
+    _disposed = true;
     stopPoll();
+    stopChecksLive();
     if (typeof document !== "undefined" && _visibilityHandler) {
       document.removeEventListener("visibilitychange", _visibilityHandler);
     }
-  });
+  }, true); // silent outside a scope (most tests)
 
   async function init() {
     // Flip the mounted flag — see `panelMounted` declaration for rationale.
     // From now on, cwd changes will auto-reload the PR list because the
     // user has expressed intent by opening the PR view at least once.
     panelMounted.value = true;
+    const why = blocked();
+    _initDue = why !== null;
+    if (why) showBlocked(why);
+    else await readRepo();
+    // Start the 5-min visibility-gated revalidation loop (no-op if hidden).
+    _lastPoll = Date.now();
+    if (typeof document === "undefined" || !document.hidden) startPoll();
+  }
+
+  /** All the panel shows of the repository, for `init()`. */
+  async function readRepo() {
+    const repo = cwd.value;
     // SWR: with a cached remote we resolve `forge` synchronously and revalidate
     // in the background, so `loadPrs()` paints from its own cache without first
     // waiting on the `gitRemoteInfo` roundtrip. Cold (no cache) still awaits so
@@ -1561,14 +2198,18 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     } else {
       await loadRemote();
     }
-    await loadPrs();
+    // Left meanwhile: the repository shown now has its own `init()`.
+    if (cwd.value !== repo) return;
+    await readList(true);
+    if (cwd.value !== repo) return;
+    if (repoNotOpenedPath(_listError) !== null) {
+      _initDue = true;
+      return;
+    }
     // Load current user in background for "assigned / reviews" filter
     loadCurrentUser();
     // Fork detection in background — only affects the create view.
     loadForkInfo();
-    // Start the 5-min visibility-gated revalidation loop (no-op if hidden).
-    _lastPoll = Date.now();
-    if (typeof document === "undefined" || !document.hidden) startPoll();
   }
 
   /**
@@ -1579,6 +2220,8 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
    */
   async function ensurePrsLoaded() {
     if (!cwd.value || filterState.value !== "open") return;
+    _ensureDue = blocked() !== null;
+    if (_ensureDue) return;
     const repo = cwd.value;
     const cached = PR_LIST_CACHE.get(repo);
     if (cached) {
@@ -1620,7 +2263,8 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     } else {
       await loadRemote();
     }
-    await loadPrs();
+    if (cwd.value !== repo) return;
+    await readList(true);
     void prefetchOpenPrs();
   }
 
@@ -1629,10 +2273,10 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     cwd,
     remote, prs, loading, refreshing, error, errorAction, forgeWebUrl, prSupported, success, filterState, filterMode,
     currentUser, currentUserLoading, currentUserError,
-    showCreateForm, newPrTitle, newPrBody, newPrBase, newPrDraft, newPrReviewers, isCreating,
+    showCreateForm, newPrTitle, newPrBody, newPrPrefill, newPrBase, newPrDraft, newPrReviewers, isCreating,
     forkInfo, newPrBaseRepo,
     mergingPr, mergeMethod,
-    selectedPr, prDetail, prChecks, checksWithConflict, prDiffFiles, prComments, prIssueComments, prReviews,
+    selectedPr, prDetail, prChecks, checksLoaded, checksWithConflict, checksError, checksOtherCommit, setDetailVisible, prDiffFiles, permalinkHeadSha, prComments, prIssueComments, prReviews,
     detailLoading, detailRefreshing, detailError, detailTab, selectedDiffFile, diffMode,
     // Viewed-file state (B2)
     viewedPaths, viewedCount, hideViewed, visibleDiffFiles, toggleViewed,
@@ -1665,10 +2309,14 @@ export function usePrPanel(cwd: Ref<string>, opts: PrPanelOptions = {}) {
     // Actions
     init, ensurePrsLoaded, loadRemote, loadPrs, loadMorePrs, loadCurrentUser, selectPr, loadDiff, loadChecks,
     revalidateOpenDetail,
+    /** Background re-fetch of the open PR's checks (live CI; exposed for tests). */
+    refreshChecks,
     createPr, checkoutPr, mergePr, armAutoMerge, disarmAutoMerge, convertDraftToReady,
+    updatePr, forgeSupportsEdit,
     handleCreateComment, handleReplyComment, handleEditComment,
     handleDeleteComment, handleApplySuggestion, handleAddToReview, handleSubmitReview,
     handleDismissReview, handleRequestReviewers, forgeSupportsDismissReview, forgeSupportsRequestReviewers,
+    handleSetThreadResolved, forgeSupportsResolveThread,
     forgeSupportsCommentEdit, forgeSupportsCommentDelete,
     loadConflictPreview, loadHotspots, loadFileHistory,
     // Helpers

@@ -1,4 +1,4 @@
-import { ref, computed, toRaw } from "vue";
+import { ref, computed, shallowReactive, toRaw } from "vue";
 import { parseGitwandrc, type MergeResult, type ConflictHunk, type GitWandOptions, type MergePolicy, type LlmFallbackConfig, type MergeContext } from "@gitwand/core";
 // `resolve`, `resolveAsync` and `parseConflictMarkers` are loaded lazily via
 // `engine()` (see ../utils/coreEngine.ts) — they pull in the classifier +
@@ -10,7 +10,6 @@ import { engine } from "../utils/coreEngine";
 import * as Comlink from "comlink";
 import { useSnapshots } from "./useSnapshots";
 import {
-  pickFolder,
   getConflictedFiles,
   readFile,
   writeFile,
@@ -30,6 +29,8 @@ import { createSemaphore } from "../utils/concurrentMap";
 import { parseLlmFallbackFromRc } from "../utils/llmFallbackRc";
 import { makeGitRunner, readHeadSha, effectiveHistoryConfig } from "./useConflictHistory";
 import { loadSettings } from "./useSettings";
+import type { SaveFailure } from "../utils/stageSaved";
+import { needsChoice } from "../utils/conflictSettled";
 
 /**
  * Reads the index via `git show` ×3 + runs `git merge-file` per call — up to 4
@@ -96,7 +97,8 @@ export interface ConflictFile {
    */
   baseEnriched?: boolean;
   /**
-   * Set when the file is genuinely unmerged but its content could not be loaded
+   * Set when the file is genuinely unmerged but its content could not be loaded,
+   * or is binary (see `loadOneConflict`)
    * — `read_file` is `read_to_string`, so any file that is not valid UTF-8 (a
    * minified build artifact, a Latin-1 source) fails here. The entry is kept in
    * the list rather than dropped: git still counts it as a conflict, the rebase
@@ -106,6 +108,8 @@ export interface ConflictFile {
    * decoding at all.
    */
   loadError?: string;
+  /** A link or a submodule: only a side to choose. `loadError` then holds the explanation. */
+  sideOnly?: boolean;
 }
 
 export interface GlobalStats {
@@ -326,12 +330,37 @@ export function buildResolvedContent(
   return buildPartialContent(original, result.resolutions, shouldApply);
 }
 
-export function useGitWand() {
+/**
+ * What `openPath` leaves in `error` when the folder has no conflicted file. Classic shows
+ * it as is; the workspace residual reads it as "nothing to show" (it is not a failure).
+ */
+export const NO_CONFLICTED_FILES = "Aucun fichier en conflit trouvé dans ce dossier.";
+
+export function useGitWand(
+  opts: {
+    rememberFolders?: boolean;
+    /** false: saveAllFiles takes no Time Machine snapshot (the caller already took its own). */
+    snapshotOnSave?: boolean;
+  } = {},
+) {
   const { addToHistory } = useFolderHistory();
 
   const files = ref<ConflictFile[]>([]);
   const selectedPath = ref<string | null>(null);
   const folderPath = ref<string | null>(null);
+
+  /** Each file's content as loaded or last saved. */
+  const kept = shallowReactive(new Map<string, string>());
+  /** A conflict rebuilt from git's index, until its file is written: nothing is decided in it. */
+  const rebuilt = shallowReactive(new Map<string, string>());
+  function wrote(path: string, content: string) {
+    kept.set(path, content);
+    rebuilt.delete(path);
+  }
+  /** The files decided on screen only, whatever there is to undo. */
+  const unsavedPaths = computed(() =>
+    files.value.filter((f) => kept.has(f.path) && kept.get(f.path) !== f.content && rebuilt.get(f.path) !== f.content).map((f) => f.path),
+  );
 
   // Phase 7.4 — Options de résolution issues du .gitwandrc du repo courant
   const resolveOptions = ref<GitWandOptions>({});
@@ -465,31 +494,6 @@ export function useGitWand() {
   const error = ref<string | null>(null);
 
   /**
-   * Open a folder and scan for conflicted files.
-   * Works in both Tauri (native dialog) and browser (prompt + dev server).
-   */
-  async function openFolder() {
-    error.value = null;
-    loading.value = true;
-
-    try {
-      const folder = await pickFolder(folderPath.value ?? undefined);
-      if (!folder) { loading.value = false; return; }
-
-      folderPath.value = folder;
-      addToHistory(folder);
-      await loadRealFiles(folder);
-    } catch (err: any) {
-      console.error("openFolder error:", err);
-      error.value = err.message ?? "Erreur inconnue";
-      // Fallback to demo data if dev server is not running
-      await loadDemoData();
-    } finally {
-      loading.value = false;
-    }
-  }
-
-  /**
    * Open a specific folder path directly (e.g. from history/favorites).
    */
   async function openPath(path: string) {
@@ -498,15 +502,14 @@ export function useGitWand() {
 
     try {
       folderPath.value = path;
-      addToHistory(path);
+      if (opts.rememberFolders !== false) addToHistory(path);
       await loadRealFiles(path);
     } catch (err: any) {
       console.error("openPath error:", err);
       error.value = err.message ?? "Erreur inconnue";
-      // Deliberately NOT loadDemoData() here. The demo set is a first-run
-      // affordance; using it as an error handler silently replaced a real
-      // repo's conflicts with fabricated paths (src/components/Header.tsx et
-      // al), so the failure surfaced as "the merge editor shows files I have
+      // Never sample data here: it once silently replaced a real repo's
+      // conflicts with fabricated paths (src/components/Header.tsx et al),
+      // so the failure surfaced as "the merge editor shows files I have
       // never seen" or, worse, as nothing at all. An empty list plus `error`
       // is honest, and lets the caller show why.
       files.value = [];
@@ -535,7 +538,7 @@ export function useGitWand() {
     const allPaths = Array.from(new Set([...conflictedPaths, ...treeConflicts.map(t => t.path)]));
 
     if (allPaths.length === 0) {
-      error.value = "Aucun fichier en conflit trouvé dans ce dossier.";
+      error.value = NO_CONFLICTED_FILES;
       files.value = [];
       return;
     }
@@ -692,6 +695,17 @@ export function useGitWand() {
     async function loadOneConflict(filePath: string): Promise<ConflictFile> {
       {
         const tc = treeMap.get(filePath);
+        // A link or a submodule on both sides is not text to merge: reading a
+        // link reads the file it points to.
+        if (tc?.hasOurs && tc.hasTheirs) {
+          return {
+            path: filePath,
+            content: "",
+            result: await core.resolveAsync("", filePath, resolveOptionsWithLlm, aiEndpointProxy, gitRunnerProxy),
+            loadError: t(tc.kind === "submodule" ? "merge.submoduleExplanation" : "merge.symlinkExplanation"),
+            sideOnly: true,
+          };
+        }
         if (tc) {
           // Tree conflict: do not parse markers. Read working-tree content best-effort (for preview).
           let content = "";
@@ -707,6 +721,8 @@ export function useGitWand() {
           };
         }
         const content = await readFile(cwd, filePath);
+        // A binary can be valid UTF-8. Git's own test: a NUL in the first 8,000 bytes.
+        if (content.slice(0, 8000).includes("\0")) throw new Error(t("merge.binaryReason"));
 
         // Cheap upfront parse (marker splitting only — no pattern classification)
         // to tell whether every hunk in this file is missing a diff3 base. When
@@ -749,29 +765,34 @@ export function useGitWand() {
 
         const result = await core.resolveAsync(content, filePath, resolveOptionsWithLlm, aiEndpointProxy, gitRunnerProxy);
         // Unmerged file with no parseable markers → reconstruct the 3-way from the index.
+        // Never "resolved": nobody decided anything. When git cannot merge the sides
+        // either (one of them is binary), this throws and the file loads as unreadable,
+        // to be settled by taking a side.
         if (result.stats.totalConflicts === 0) {
-          try {
-            const rec = await reconstructLimiter.run(() => reconstructConflict(cwd, filePath));
-            if (rec.content.includes("<<<<<<<")) {
-              if (rec.wtMatchesSide) {
-                // Working tree is just one side → swap in reconstructed markers and resolve normally.
-                return {
-                  path: filePath,
-                  content: rec.content,
-                  result: await core.resolveAsync(rec.content, filePath, resolveOptionsWithLlm, aiEndpointProxy, gitRunnerProxy),
-                  reconstructed: true,
-                };
-              }
-              // Working tree matches no side → possible manual edit; keep it, offer a choice.
-              return { path: filePath, content, result, markerless: { reconstructed: rec.content } };
-            }
-          } catch { /* not reconstructable → fall through to plain result */ }
+          const rec = await reconstructLimiter.run(() => reconstructConflict(cwd, filePath));
+          if (rec.content.includes("<<<<<<<") && rec.wtMatchesSide) {
+            // Declared `binary` in .gitattributes: git left our side there on purpose.
+            if (rec.declaredBinary) throw new Error(t("merge.binaryReason"));
+            // Working tree is just one side → swap in reconstructed markers and resolve normally.
+            return {
+              path: filePath,
+              content: rec.content,
+              result: await core.resolveAsync(rec.content, filePath, resolveOptionsWithLlm, aiEndpointProxy, gitRunnerProxy),
+              reconstructed: true,
+            };
+          }
+          // Working tree matches no side → possible manual edit; keep it, offer a choice.
+          // The same when the sides merge without a conflict in the text (their modes differ…).
+          return { path: filePath, content, result, markerless: { reconstructed: rec.content } };
         }
         return { path: filePath, content, result };
       }
     }
 
     files.value = loaded;
+    kept.clear();
+    rebuilt.clear();
+    for (const f of loaded) kept.set(f.path, f.content);
     if (loaded.length > 0) {
       selectedPath.value = loaded[0].path;
     }
@@ -781,113 +802,6 @@ export function useGitWand() {
     const { recordFile } = useTierStats();
     for (const f of loaded) {
       recordFile(cwd, f.path, f.result.stats);
-    }
-  }
-
-  /**
-   * Load demo conflicted files for development/preview.
-   */
-  async function loadDemoData() {
-    const demoFiles: Array<{ path: string; content: string }> = [
-      {
-        path: "src/components/Header.tsx",
-        content: `import React from "react";
-<<<<<<< ours
-import { useState, useEffect } from "react";
-import { Logo } from "./Logo";
-||||||| base
-import { useState } from "react";
-import { Logo } from "./Logo";
-=======
-import { useState } from "react";
-import { Logo } from "./Logo";
-import { ThemeToggle } from "./ThemeToggle";
->>>>>>> theirs
-
-export function Header() {
-<<<<<<< ours
-  const [menuOpen, setMenuOpen] = useState(false);
-  useEffect(() => {
-    document.title = "GitWand App";
-  }, []);
-||||||| base
-  const [menuOpen, setMenuOpen] = useState(false);
-=======
-  const [menuOpen, setMenuOpen] = useState(false);
->>>>>>> theirs
-
-  return (
-    <header>
-      <Logo />
-      <nav>{menuOpen && <Menu />}</nav>
-    </header>
-  );
-}`,
-      },
-      {
-        path: "src/utils/config.ts",
-        content: `<<<<<<< ours
-export const API_URL = "https://api.staging.example.com";
-export const TIMEOUT = 5000;
-export const RETRIES = 3;
-export const DEBUG = true;
-||||||| base
-export const API_URL = "https://api.example.com";
-export const TIMEOUT = 5000;
-export const RETRIES = 3;
-=======
-export const API_URL = "https://api.production.com";
-export const TIMEOUT = 5000;
-export const RETRIES = 3;
->>>>>>> theirs`,
-      },
-      {
-        path: "src/services/api.ts",
-        content: `import axios from "axios";
-import { API_URL } from "../utils/config";
-
-<<<<<<< ours
-export async function fetchUsers() {
-  const response = await axios.get(\`\${API_URL}/users\`, {
-    timeout: 5000,
-    headers: { "X-Client": "gitwand" },
-  });
-  return response.data;
-}
-=======
-export async function fetchUsers() {
-  const { data } = await fetch(\`\${API_URL}/users\`).then(r => r.json());
-  return data;
-}
->>>>>>> theirs`,
-      },
-      {
-        path: "package.json",
-        content: `{
-  "name": "my-app",
-<<<<<<< ours
-  "version": "2.1.0",
-||||||| base
-  "version": "2.0.0",
-=======
-  "version": "2.1.0",
->>>>>>> theirs
-  "license": "MIT"
-}`,
-      },
-    ];
-
-    const core = await engine();
-    files.value = await Promise.all(
-      demoFiles.map(async ({ path, content }) => ({
-        path,
-        content,
-        result: await core.resolve(content, path, toRaw(resolveOptions.value)),
-      })),
-    );
-
-    if (files.value.length > 0) {
-      selectedPath.value = files.value[0].path;
     }
   }
 
@@ -1145,6 +1059,7 @@ export async function fetchUsers() {
       const file = files.value.find((f) => f.path === path);
       if (!file?.markerless) return;
       const newContent = file.markerless.reconstructed;
+      rebuilt.set(path, newContent);
       pushUndo();
       // Builds a fresh entry rather than spreading `file`: the reconstructed
       // file is no longer markerless, so `markerless` must not survive.
@@ -1201,16 +1116,24 @@ export async function fetchUsers() {
   }
 
   /**
-   * Save a resolved file back to disk.
+   * Save a resolved file back to disk. Never throws: what could not be written
+   * is returned (and in `error`), and must not be staged (utils/stageSaved.ts).
    */
-  async function saveFile(path: string) {
+  async function saveFile(path: string): Promise<SaveFailure[]> {
     const file = files.value.find((f) => f.path === path);
-    if (!file || !folderPath.value) return;
+    if (!file || !folderPath.value) return [{ path, message: "not open" }];
+    // Its text is a preview, or nothing: writing it would lose the file.
+    if (needsChoice(file)) return [{ path, message: "needs a choice" }];
 
     try {
-      await writeFile(folderPath.value, path, file.content);
+      const { content } = file;
+      await writeFile(folderPath.value, path, content, { noFollow: true });
+      wrote(path, content);
+      return [];
     } catch (err: any) {
-      error.value = `Erreur sauvegarde: ${err.message}`;
+      const message = err?.message ?? String(err);
+      error.value = `Erreur sauvegarde: ${message}`;
+      return [{ path, message }];
     }
   }
 
@@ -1229,9 +1152,15 @@ export async function fetchUsers() {
    * bien sur disque. Comportement antérieur : bail-on-first, laissait les
    * fichiers restants non sauvés — perte de travail lors d'un simple
    * permission error isolé.
+   *
+   * Renvoie les fichiers non écrits : ils ne doivent pas être indexés
+   * (utils/stageSaved.ts).
    */
-  async function saveAllFiles() {
-    if (!folderPath.value) return;
+  async function saveAllFiles(): Promise<SaveFailure[]> {
+    if (!folderPath.value) return files.value.map(({ path }) => ({ path, message: "not open" }));
+    // Not those that need a choice: their text is a preview, or nothing at all.
+    const writable = () => files.value.filter((f) => !needsChoice(f));
+    if (writable().length === 0) return [];
 
     // v3.8 Time Machine: writing every resolved file back is exactly the
     // "more auto-apply" the snapshot safety net exists for, and unlike the
@@ -1242,17 +1171,21 @@ export async function fetchUsers() {
     // The label is stored in the snapshot's commit message, so it stays in
     // English like the Rust-side labels and like git's own reflog subjects.
     // The UI localises the `kind`, not this string.
-    await useSnapshots().capture(
-      folderPath.value,
-      "resolution",
-      `Apply resolutions to ${files.value.length} file(s)`,
-    );
+    if (opts.snapshotOnSave !== false) {
+      await useSnapshots().capture(
+        folderPath.value,
+        "resolution",
+        `Apply resolutions to ${writable().length} file(s)`,
+      );
+    }
 
     const failures: Array<{ index: number; path: string; err: unknown }> = [];
     await Promise.all(
-      files.value.map(async (file, index) => {
+      writable().map(async (file, index) => {
         try {
-          await writeFile(folderPath.value!, file.path, file.content);
+          const { content } = file;
+          await writeFile(folderPath.value!, file.path, content, { noFollow: true });
+          wrote(file.path, content);
         } catch (err) {
           failures.push({ index, path: file.path, err });
         }
@@ -1263,13 +1196,13 @@ export async function fetchUsers() {
       // Rapport stable : premier échec selon l'ordre d'origine, pas selon
       // l'ordre dans lequel les promesses se résolvent.
       failures.sort((a, b) => a.index - b.index);
-      const first = failures[0];
-      const msg = first.err instanceof Error ? first.err.message : String(first.err);
-      error.value = `Erreur sauvegarde ${first.path}: ${msg}`;
-      return;
+      const failed = failures.map(({ path, err }) => ({ path, message: err instanceof Error ? err.message : String(err) }));
+      error.value = `Erreur sauvegarde ${failed[0].path}: ${failed[0].message}`;
+      return failed;
     }
 
     error.value = null;
+    return [];
   }
 
   function selectFile(path: string) {
@@ -1306,9 +1239,9 @@ export async function fetchUsers() {
     folderPath,
     loading,
     error,
+    unsavedPaths,
     canUndo,
     canRedo,
-    openFolder,
     resolveAll,
     resolveFile,
     resolveHunkManual,

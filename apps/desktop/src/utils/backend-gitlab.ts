@@ -2,7 +2,7 @@
 // Extracted from backend.ts as part of the v2.11 backend split to keep module size manageable.
 // Consumers should import directly from this file instead of backend.ts for these symbols.
 
-import { isTauri, tauriInvoke, devFetch, DEV_SERVER } from "./backend-core";
+import { isTauri, tauriInvoke, devFetch, DEV_SERVER, IPC_TIMEOUT } from "./backend-core";
 import {
   PullRequest,
   PullRequestDetail,
@@ -11,6 +11,8 @@ import {
   CLOSED_AUTO_MERGE,
   UNSUPPORTED_AUTO_MERGE,
   CICheck,
+  type CICheckRaw,
+  mapCICheck,
   CIAnnotation,
   CIAnnotationRaw,
   mapAnnotation,
@@ -18,6 +20,7 @@ import {
   PrReview,
   ReviewerCandidate,
   PrReaction,
+  type PrEdit,
 } from "./backend-pr";
 
 // ─── GitLab / glab CLI wrappers (§2.x Forge integrations) ──────────────────
@@ -33,14 +36,6 @@ import {
 // gl* commands are unaffected.
 //
 // Auth: managed by `glab auth login` — no token is ever passed via IPC.
-
-/** Detect if `glab` CLI is installed in the context of a given repo. */
-export async function detectGlab(cwd: string): Promise<boolean> {
-  if (isTauri()) {
-    return tauriInvoke<boolean>("detect_glab", { cwd });
-  }
-  return false;
-}
 
 /** Raw shape of the Rust `PullRequest` struct as it crosses IPC — snake_case,
  *  since that struct has no `#[serde(rename_all = "camelCase")]`. */
@@ -117,7 +112,7 @@ export async function glGetMr(cwd: string, iid: number): Promise<PullRequestDeta
     url: raw.url, additions: raw.additions, deletions: raw.deletions,
     changedFiles: raw.changed_files, comments: raw.comments,
     reviewComments: raw.review_comments, labels: raw.labels, reviewers: raw.reviewers,
-    mergeable: raw.mergeable, checksStatus: raw.checks_status,
+    mergeable: raw.mergeable, mergeStateStatus: "", checksStatus: raw.checks_status,
     canMerge: raw.can_merge ?? null, headSha: raw.head_sha ?? "",
     autoMerge: raw.autoMerge ?? CLOSED_AUTO_MERGE,
     autoMergeSupport: raw.autoMergeSupport ?? UNSUPPORTED_AUTO_MERGE,
@@ -147,15 +142,10 @@ export async function glMrDiff(cwd: string, iid: number): Promise<string> {
 /** Get CI pipeline status for a MR. */
 export async function glMrPipelines(cwd: string, iid: number): Promise<CICheck[]> {
   if (!isTauri()) return [];
-  const raw = await tauriInvoke<
-    { name: string; state: string; conclusion: string; details_url: string }[]
-  >("gl_mr_pipelines", { cwd, iid });
-  // Rust's `CICheck` has no `#[serde(rename_all = "camelCase")]`, so this is
-  // snake_case off the wire — map `details_url` -> `detailsUrl` or the CI
-  // tab's pipeline-link button (`v-if="c.detailsUrl"`) never renders (#161).
-  return raw.map((c) => ({
-    name: c.name, state: c.state, conclusion: c.conclusion, detailsUrl: c.details_url,
-  }));
+  // snake_case off the wire: without the mapping, the CI tab's pipeline-link
+  // button (`v-if="c.detailsUrl"`) never renders (#161).
+  const raw = await tauriInvoke<CICheckRaw[]>("gl_mr_pipelines", { cwd, iid });
+  return raw.map(mapCICheck);
 }
 
 /** Get codequality annotations for a MR (v2.18). Returns [] when no report exists. */
@@ -180,7 +170,9 @@ export async function glCreateMr(
     cwd, title, body,
     sourceBranch, targetBranch, draft,
     reviewers: reviewers ?? [],
-  });
+  // Up to two glab runs (GLAB_TIMEOUT each) when an old glab needs the
+  // description on argv: more than the default 30 s.
+  }, IPC_TIMEOUT.NETWORK);
   return mapGlPullRequest(raw);
 }
 
@@ -238,6 +230,12 @@ export async function glCheckoutMr(cwd: string, iid: number): Promise<void> {
 export async function glConvertDraftToReady(cwd: string, iid: number): Promise<void> {
   if (!isTauri()) throw new Error("glConvertDraftToReady requires Tauri");
   return tauriInvoke<void>("gl_convert_draft_to_ready", { cwd, iid });
+}
+
+/** Edit a MR's title and/or description; an omitted field is left unchanged. */
+export async function glMrEdit(cwd: string, iid: number, edit: PrEdit): Promise<void> {
+  if (!isTauri()) throw new Error("glMrEdit requires Tauri");
+  return tauriInvoke<void>("gl_mr_edit", { cwd, iid, title: edit.title ?? null, body: edit.body ?? null });
 }
 
 /**
