@@ -12,6 +12,7 @@
 import { computed, onMounted, nextTick, ref } from "vue";
 import { useI18n } from "../composables/useI18n";
 import { ghFork, pickFolder } from "../utils/backend";
+import { isGitFolderName, repoNameFromUrl } from "../utils/cloneName";
 import { requireOnline } from "../utils/networkGuard";
 import BaseModal from "./BaseModal.vue";
 
@@ -28,25 +29,28 @@ const isForking = ref(false);
 const error = ref<string | null>(null);
 const urlInputEl = ref<HTMLInputElement | null>(null);
 
-const repoName = computed(() => {
-  const trimmed = url.value.trim().replace(/\/+$/, "").replace(/\.git$/, "");
-  if (!trimmed) return "";
-  const parts = trimmed.split(/[/:]/);
-  return parts[parts.length - 1] ?? "";
-});
+const repoName = computed(() => repoNameFromUrl(url.value));
 
 const destination = computed(() => {
   if (!parentDir.value || !repoName.value) return "";
   return `${parentDir.value.replace(/\/+$/, "")}/${repoName.value}`;
 });
 
+const reservedName = computed(() => isGitFolderName(repoName.value));
+
 const canFork = computed(
-  () => !isForking.value && url.value.trim().length > 0 && parentDir.value.length > 0 && repoName.value.length > 0,
+  () => !isForking.value && url.value.trim().length > 0 && parentDir.value.length > 0 && repoName.value.length > 0 && !reservedName.value,
 );
 
+/** The backend writes only into a folder picked in this session: the field is never typed. */
 async function browseForParent() {
-  const path = await pickFolder();
-  if (path) parentDir.value = path;
+  error.value = null;
+  try {
+    const path = await pickFolder("parent");
+    if (path) parentDir.value = path;
+  } catch (err: unknown) {
+    error.value = err instanceof Error ? err.message : String(err);
+  }
 }
 
 async function onFork() {
@@ -121,10 +125,11 @@ onMounted(() => {
         <div class="fm-parent-row">
           <input
             id="fm-parent"
-            v-model="parentDir"
+            :value="parentDir"
             type="text"
+            readonly
             class="fm-input mono"
-            :placeholder="t('fork.parentPlaceholder')"
+            :placeholder="t('common.noFolderChosen')"
             autocomplete="off"
             spellcheck="false"
             :disabled="isForking"
@@ -144,6 +149,8 @@ onMounted(() => {
         {{ t("fork.willForkInto") }}
         <span class="mono fm-dest-path">{{ destination }}</span>
       </p>
+
+      <p v-if="reservedName" class="fm-error" role="alert">{{ t("clone.reservedName", repoName) }}</p>
 
       <p v-if="error" class="fm-error" role="alert">{{ error }}</p>
 
@@ -225,6 +232,11 @@ onMounted(() => {
 .fm-input:focus {
   border-color: var(--color-accent);
   box-shadow: 0 0 0 3px var(--color-accent-soft);
+}
+
+.fm-input:read-only {
+  cursor: default;
+  text-overflow: ellipsis;
 }
 
 .fm-input:disabled {

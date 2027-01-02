@@ -50,7 +50,7 @@ pnpm install
 cd apps/desktop && pnpm dev:web
 
 # Dev app complète (avec Rust/Tauri, recompile le backend)
-cd apps/desktop && pnpm dev
+cd apps/desktop && pnpm tauri dev
 
 # Build tous les workspaces
 pnpm build
@@ -74,6 +74,7 @@ pnpm test
 - `.github/workflows/release.yml` — release desktop (macOS universal, Ubuntu, Windows)
 - `.github/workflows/publish.yml` — publication npm (`@gitwand/core`, `@gitwand/cli`, `@gitwand/mcp`)
 - `.github/workflows/deploy-website.yml` — déploiement docs VitePress
+- `.github/workflows/cargo-deny.yml` — `cargo deny` sur les dépendances Rust du desktop (failles, licences, sources), aussi chaque jour ; config dans `apps/desktop/src-tauri/deny.toml`
 
 ## Documentation contextuelle
 
@@ -86,10 +87,3 @@ Chaque sous-répertoire possède son propre `CLAUDE.md` avec des règles spécif
 - `packages/cli/CLAUDE.md` — CLI (commandes yargs, exit codes, stdin/stdout)
 - `packages/mcp/CLAUDE.md` — Serveur MCP (outils MCP, protocole, transport stdio)
 - `packages/vscode/CLAUDE.md` — Extension VS Code (activation, contributes, VSIX)
-
-## Points d'attention globaux
-
-- **Lire `AGENTS.md` en premier** (importé via `@AGENTS.md` en tête de ce fichier) — il contient les règles de sécurité et conventions critiques transverses.
-- **Ne jamais éditer les versions manuellement** — utiliser `./scripts/bump-version.sh X.Y.Z`.
-- **`packages/core` = zéro Node.js** — vérifier avant tout ajout de dépendance.
-- Chaque sous-`CLAUDE.md` affine les règles pour son périmètre ; le lire avant de modifier le sous-répertoire correspondant.

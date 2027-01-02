@@ -34,7 +34,9 @@
 //! token is never logged or returned to the frontend.
 
 use super::curl_util::{bearer_config, curl_with_status, run_curl};
-use crate::git::{git_cmd, hidden_cmd};
+use crate::git::{git_cmd, hidden_cmd, PATCH_CONFIG, PATCH_FLAGS};
+use crate::repo_registry::RepoDir;
+use crate::stack::meta::validate_branch_name;
 use crate::types::*;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -91,8 +93,7 @@ fn client_id() -> String {
 
 /// Read a value from the keychain under `AZ_SERVICE` / `account`.
 fn read_secret(account: &str) -> Option<String> {
-    let entry = keyring::Entry::new(AZ_SERVICE, account).ok()?;
-    let v = entry.get_password().ok()?;
+    let v = crate::keychain::read(AZ_SERVICE, account).ok()?;
     let v = v.trim().to_string();
     if v.is_empty() {
         None
@@ -103,23 +104,15 @@ fn read_secret(account: &str) -> Option<String> {
 
 /// Store a value in the keychain under `AZ_SERVICE` / `account`.
 fn write_secret(account: &str, value: &str) -> Result<(), String> {
-    let entry = keyring::Entry::new(AZ_SERVICE, account)
-        .map_err(|e| format!("keyring init failed: {}", e))?;
-    entry
-        .set_password(value)
+    crate::keychain::write(AZ_SERVICE, account, value)
         .map_err(|e| format!("Failed to store Azure token: {}", e))
 }
 
 /// Delete a value from the keychain under `AZ_SERVICE` / `account`. A missing
 /// entry is not an error — sign-out is idempotent.
 fn delete_secret(account: &str) -> Result<(), String> {
-    let entry = keyring::Entry::new(AZ_SERVICE, account)
-        .map_err(|e| format!("keyring init failed: {}", e))?;
-    match entry.delete_password() {
-        Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("Failed to delete Azure token: {}", e)),
-    }
+    crate::keychain::delete(AZ_SERVICE, account)
+        .map_err(|e| format!("Failed to delete Azure token: {}", e))
 }
 
 /// Read the Settings-managed Azure access token from the OS keychain.
@@ -238,12 +231,9 @@ fn azure_repo(cwd: &str) -> Result<AzureRepo, String> {
         return Err("No 'origin' remote found in this repo.".to_string());
     }
     let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    parse_azure_remote(&url).ok_or_else(|| {
-        format!(
-            "Could not parse an Azure DevOps repo from remote URL: {}",
-            url
-        )
-    })
+    // The address is not repeated: it may hold a password or a token.
+    parse_azure_remote(&url)
+        .ok_or_else(|| "The address of 'origin' is not an Azure DevOps repository.".to_string())
 }
 
 fn parse_azure_remote(url: &str) -> Option<AzureRepo> {
@@ -569,6 +559,7 @@ fn json_to_pr(r: &AzureRepo, pr: &serde_json::Value) -> PullRequest {
         checks_rollup: String::new(),
         comment_count: 0,
         auto_merge: az_auto_merge_state(pr),
+        cross_repo: false,
     }
 }
 
@@ -616,6 +607,7 @@ fn json_to_detail(r: &AzureRepo, pr: &serde_json::Value) -> PullRequestDetail {
             })
             .unwrap_or_default(),
         mergeable,
+        merge_state_status: String::new(),
         checks_status: String::new(),
         // Azure merge permission needs the Security/Permissions API — not
         // cheaply available here. Unknown ⇒ UI gates on errors only.
@@ -831,7 +823,10 @@ fn rest_pr_detail(cwd: &str, number: i64) -> Result<PullRequestDetail, String> {
 fn diff_numstat(cwd: &str, source: &str, target: &str) -> (i64, i64, i64) {
     let range = format!("origin/{}...origin/{}", target, source);
     let out = match git_cmd()
-        .args(["diff", "--numstat", &range])
+        .args(PATCH_CONFIG)
+        .args(["diff", "--numstat", "--no-textconv"])
+        .args(PATCH_FLAGS)
+        .arg(&range)
         .current_dir(cwd)
         .output()
     {
@@ -852,17 +847,40 @@ fn diff_numstat(cwd: &str, source: &str, target: &str) -> (i64, i64, i64) {
     (files, adds, dels)
 }
 
+/// git's own words without the query of the addresses in them, where a token
+/// may be: git leaves out only the user and password. An address is one line,
+/// between quotes or up to a space.
+fn without_queries(text: &str) -> String {
+    let cut = |line: &str| {
+        let Some(from) = line.find('?') else {
+            return line.to_string();
+        };
+        let rest = &line[from..];
+        // The last quote: the query may hold one.
+        let end = rest
+            .rfind('\'')
+            .or_else(|| rest.find(char::is_whitespace))
+            .unwrap_or(rest.len());
+        format!("{}{}", &line[..from], &rest[end..])
+    };
+    text.lines().map(cut).collect::<Vec<_>>().join("\n")
+}
+
 /// Diff is produced locally: fetch both PR branches from origin and diff the
 /// merge base. Azure DevOps has no single unified-patch endpoint.
-fn fetch_pr_branches(cwd: &str, source: &str, target: &str) -> Result<(), String> {
+pub(super) fn fetch_pr_branches(cwd: &str, source: &str, target: &str) -> Result<(), String> {
     // Write guard: fetching the PR branches updates remote-tracking refs and can
     // race the single-repo view of the same repo on `index.lock`. None of the
     // three callers (`rest_pr_detail`/`rest_pr_diff`/`rest_pr_files`) hold a repo
     // lock, so acquiring here can't re-lock (the RwLock is non-reentrant). Held
     // only for the fetch; the diffs the callers run afterwards are read-only.
     let _repo = crate::git::repo_lock::write(cwd);
+    // The names come from the server.
+    validate_branch_name(source)?;
+    validate_branch_name(target)?;
     let out = git_cmd()
-        .args(["fetch", "origin", source, target])
+        .args(["fetch", "origin"])
+        .args([source, target].map(|b| format!("refs/heads/{b}")))
         .current_dir(cwd)
         .output()
         .map_err(|e| format!("git fetch failed: {}", e))?;
@@ -871,7 +889,7 @@ fn fetch_pr_branches(cwd: &str, source: &str, target: &str) -> Result<(), String
             "git fetch {}/{} failed: {}",
             source,
             target,
-            String::from_utf8_lossy(&out.stderr).trim()
+            without_queries(String::from_utf8_lossy(&out.stderr).trim())
         ));
     }
     Ok(())
@@ -883,8 +901,12 @@ fn rest_pr_diff(cwd: &str, number: i64) -> Result<String, String> {
     let target = short_ref(&js(&pr, "targetRefName"));
     fetch_pr_branches(cwd, &source, &target)?;
     let range = format!("origin/{}...origin/{}", target, source);
+    // The PR's patch, parsed by the frontend: the user's patch config pinned.
     let out = git_cmd()
-        .args(["diff", &range])
+        .args(PATCH_CONFIG)
+        .args(["diff", "--no-textconv"])
+        .args(PATCH_FLAGS)
+        .arg(&range)
         .current_dir(cwd)
         .output()
         .map_err(|e| format!("git diff failed: {}", e))?;
@@ -904,6 +926,7 @@ fn rest_pr_files(cwd: &str, number: i64) -> Result<Vec<String>, String> {
     fetch_pr_branches(cwd, &source, &target)?;
     let range = format!("origin/{}...origin/{}", target, source);
     let out = git_cmd()
+        .args(PATCH_CONFIG)
         .args(["diff", "--name-only", &range])
         .current_dir(cwd)
         .output()
@@ -1223,16 +1246,35 @@ fn rest_pr_ready(cwd: &str, number: i64) -> Result<(), String> {
     Ok(())
 }
 
+fn rest_pr_edit(
+    cwd: &str,
+    number: i64,
+    title: &Option<String>,
+    body: &Option<String>,
+) -> Result<(), String> {
+    let payload = super::pr_edit::edit_payload(title, body, "description")?;
+    let r = azure_repo(cwd)?;
+    let url = with_api_version(&format!("{}/pullrequests/{}", r.api_base(), number));
+    az_json("PATCH", &url, Some(&payload.to_string()))?;
+    Ok(())
+}
+
 fn rest_checkout_pr(cwd: &str, number: i64) -> Result<(), String> {
     let (_r, pr) = get_pr_json(cwd, number)?;
-    let source = short_ref(&js(&pr, "sourceRefName"));
+    checkout_source(cwd, &short_ref(&js(&pr, "sourceRefName")))
+}
+
+/// The git half of `rest_checkout_pr`: fetch the PR's branch, check it out.
+pub(super) fn checkout_source(cwd: &str, source: &str) -> Result<(), String> {
+    // The name comes from the server.
+    validate_branch_name(source)?;
     // Write guard: fetch + checkout mutate refs and the worktree, colliding on
-    // `.git/index.lock` with a single-repo view of the same repo. Acquired after
-    // the network `get_pr_json` above so the lock isn't held during the REST
-    // round-trip; held across both git ops (non-reentrant — acquire once).
+    // `.git/index.lock` with a single-repo view of the same repo. The caller's
+    // network `get_pr_json` is done by now, so the lock isn't held during the
+    // REST round-trip; held across both git ops (non-reentrant — acquire once).
     let _repo = crate::git::repo_lock::write(cwd);
     let fetch = git_cmd()
-        .args(["fetch", "origin", &source])
+        .args(["fetch", "origin", &format!("refs/heads/{source}")])
         .current_dir(cwd)
         .output()
         .map_err(|e| format!("git fetch failed: {}", e))?;
@@ -1244,7 +1286,7 @@ fn rest_checkout_pr(cwd: &str, number: i64) -> Result<(), String> {
         ));
     }
     let checkout = git_cmd()
-        .args(["checkout", &source])
+        .args(["checkout", source, "--"])
         .current_dir(cwd)
         .output()
         .map_err(|e| format!("git checkout failed: {}", e))?;
@@ -1367,6 +1409,20 @@ fn rest_pr_create_comment(cwd: &str, number: i64, body: &str) -> Result<serde_js
 
 /// Map an Azure policy-evaluation `status` to (state, conclusion) in the
 /// vocabulary the frontend merge-readiness logic understands.
+/// A pending policy is "queued" only when a build will move it by itself (a
+/// build validation policy with automatic queueing). Any other one (reviewers,
+/// comment resolution, work item linking, a status an external service has not
+/// posted, a build someone must queue by hand) waits on a person or on someone
+/// else: "waiting", which the CI tab shows as pending but does not poll
+/// (utils/ciChecks.ts).
+fn pending_policy_state(automatic_build: bool, state: &'static str) -> &'static str {
+    if state == "queued" && !automatic_build {
+        "waiting"
+    } else {
+        state
+    }
+}
+
 fn map_policy_status(status: &str) -> (&'static str, &'static str) {
     match status {
         "approved" => ("completed", "SUCCESS"),
@@ -1381,16 +1437,17 @@ fn map_policy_status(status: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// Resolve a build's real outcome to `(state, conclusion)`. Build-validation
-/// policy evaluations can report `queued` while the build itself has already
-/// completed — possibly failed — so the build result is the source of truth.
-/// Best-effort: returns `None` on any error so the caller keeps the policy
-/// status. A still-running build maps to pending (yellow).
+/// Resolve a build's real outcome to `(state, conclusion, commit)`.
+/// Build-validation policy evaluations can report `queued` while the build
+/// itself has already completed — possibly failed — so the build result is the
+/// source of truth. Best-effort: returns `None` on any error so the caller keeps
+/// the policy status. A still-running build maps to pending (yellow). `commit`
+/// is the PR head the build ran for (see `az_build_pr_source_sha`).
 fn azure_build_outcome(
     org: &str,
     project: &str,
     build_id: i64,
-) -> Option<(&'static str, &'static str)> {
+) -> Option<(&'static str, &'static str, String)> {
     let url = format!(
         "https://dev.azure.com/{}/{}/_apis/build/builds/{}?api-version=7.1",
         urlenc(org),
@@ -1398,16 +1455,30 @@ fn azure_build_outcome(
         build_id,
     );
     let v = az_json("GET", &url, None).ok()?;
+    let sha = az_build_pr_source_sha(&v);
     // `status`: notStarted / inProgress / completed / cancelling / postponed.
     if js(&v, "status") != "completed" {
-        return Some(("in_progress", ""));
+        return Some(("in_progress", "", sha));
     }
     // `result`: succeeded / partiallySucceeded / failed / canceled.
-    Some(match js(&v, "result").as_str() {
+    let (state, conclusion) = match js(&v, "result").as_str() {
         "succeeded" => ("completed", "SUCCESS"),
         "failed" | "partiallySucceeded" | "canceled" => ("completed", "FAILURE"),
         _ => ("completed", ""),
-    })
+    };
+    Some((state, conclusion, sha))
+}
+
+/// The PR head commit a build ran for: `triggerInfo["pr.sourceSha"]`. Not the
+/// build's `sourceVersion`, which for a PR build is the merge commit Azure
+/// made, never the PR's head. "" when the build was not triggered by a PR.
+fn az_build_pr_source_sha(build: &serde_json::Value) -> String {
+    build
+        .get("triggerInfo")
+        .and_then(|t| t.get("pr.sourceSha"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Rank a check's `conclusion` by how "resolved & positive" it is, so duplicate
@@ -1471,6 +1542,16 @@ fn rollup_from_checks(checks: &[CICheck]) -> String {
     }
 }
 
+/// True when the policy-evaluations API is simply not available for this repo
+/// or user: 400 (preview API refused), 403 (no permission on policies) or 404
+/// (none configured). Other errors (429 rate limiting, 5xx, network) are a
+/// failed fetch. Matches the error `finalize_json` builds.
+fn az_policies_unavailable(err: &str) -> bool {
+    ["400", "403", "404"]
+        .iter()
+        .any(|code| err.starts_with(&format!("Azure DevOps API error ({})", code)))
+}
+
 fn rest_pr_checks(cwd: &str, number: i64) -> Result<Vec<CICheck>, String> {
     let (r, pr) = get_pr_json(cwd, number)?;
     let project_id = pr
@@ -1492,10 +1573,13 @@ fn rest_pr_checks(cwd: &str, number: i64) -> Result<Vec<CICheck>, String> {
         urlenc(project_id),
         urlenc(&artifact),
     );
-    // Policies may be disabled on the repo — treat any failure as "no checks".
+    // Policies unavailable (see az_policies_unavailable): no evaluations, and
+    // the reviewer fallback below still applies. Anything else is a failed
+    // fetch and stays an error, so the CI tab keeps a running list on screen.
     let v = match az_json("GET", &url, None) {
         Ok(v) => v,
-        Err(_) => return Ok(Vec::new()),
+        Err(e) if az_policies_unavailable(&e) => serde_json::Value::Null,
+        Err(e) => return Err(e),
     };
     let evals = v
         .get("value")
@@ -1560,6 +1644,13 @@ fn rest_pr_checks(cwd: &str, number: i64) -> Result<Vec<CICheck>, String> {
                 None => name.clone(),
             };
             let (mut state, mut conclusion) = map_policy_status(&js(e, "status"));
+            // A build policy set to manual queueing waits on a person too.
+            let manual_build = settings
+                .and_then(|s| s.get("manualQueueOnly"))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            state = pending_policy_state(build_def_id.is_some() && !manual_build, state);
+            let mut commit_sha = String::new();
             let is_expired = e
                 .get("context")
                 .and_then(|c| c.get("isExpired"))
@@ -1581,9 +1672,10 @@ fn rest_pr_checks(cwd: &str, number: i64) -> Result<Vec<CICheck>, String> {
                 // shows "1 required check failed" while the policy re-evaluation
                 // is still queued). The build result is authoritative, so resolve
                 // it when a `buildId` is present and override the policy status.
-                if let Some((s, c)) = azure_build_outcome(&r.org, project_id, bid) {
+                if let Some((s, c, sha)) = azure_build_outcome(&r.org, project_id, bid) {
                     state = s;
                     conclusion = c;
+                    commit_sha = sha;
                 }
             }
             Some((
@@ -1593,6 +1685,7 @@ fn rest_pr_checks(cwd: &str, number: i64) -> Result<Vec<CICheck>, String> {
                     state: state.to_string(),
                     conclusion: conclusion.to_string(),
                     details_url: String::new(),
+                    commit_sha,
                 },
             ))
         })
@@ -1632,9 +1725,12 @@ fn pending_reviewer_check(pr: &serde_json::Value) -> Option<CICheck> {
         } else {
             "Waiting for reviewer approval".to_string()
         },
-        state: "queued".to_string(),
+        // Waits on a person: pending, not polled (see the policy loop).
+        state: "waiting".to_string(),
         conclusion: if any_rejected { "FAILURE" } else { "" }.to_string(),
         details_url: String::new(),
+        // A reviewer requirement is the PR's, not a commit's.
+        commit_sha: String::new(),
     })
 }
 
@@ -1763,61 +1859,61 @@ pub(crate) async fn az_current_user() -> Result<String, String> {
 
 #[tauri::command]
 pub(crate) async fn az_list_prs(
-    cwd: String,
+    cwd: RepoDir,
     state: String,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<PullRequest>, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_list_prs(&cwd, &state, limit, offset))
+    tauri::async_runtime::spawn_blocking(move || rest_list_prs(cwd.as_str(), &state, limit, offset))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_pr_count(cwd: String, state: String) -> Result<i64, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_count(&cwd, &state))
+pub(crate) async fn az_pr_count(cwd: RepoDir, state: String) -> Result<i64, String> {
+    tauri::async_runtime::spawn_blocking(move || rest_pr_count(cwd.as_str(), &state))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_pr_detail(cwd: String, number: i64) -> Result<PullRequestDetail, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_detail(&cwd, number))
+pub(crate) async fn az_pr_detail(cwd: RepoDir, number: i64) -> Result<PullRequestDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || rest_pr_detail(cwd.as_str(), number))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_pr_diff(cwd: String, number: i64) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_diff(&cwd, number))
+pub(crate) async fn az_pr_diff(cwd: RepoDir, number: i64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || rest_pr_diff(cwd.as_str(), number))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_pr_files(cwd: String, number: i64) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_files(&cwd, number))
+pub(crate) async fn az_pr_files(cwd: RepoDir, number: i64) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || rest_pr_files(cwd.as_str(), number))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_reviewer_candidates(cwd: String) -> Result<Vec<ReviewerCandidate>, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_reviewer_candidates(&cwd))
+pub(crate) async fn az_reviewer_candidates(cwd: RepoDir) -> Result<Vec<ReviewerCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(move || rest_reviewer_candidates(cwd.as_str()))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_branches(cwd: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_branches(&cwd))
+pub(crate) async fn az_branches(cwd: RepoDir) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || rest_branches(cwd.as_str()))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn az_create_pr(
-    cwd: String,
+    cwd: RepoDir,
     title: String,
     body: String,
     base: Option<String>,
@@ -1826,7 +1922,7 @@ pub(crate) async fn az_create_pr(
 ) -> Result<PullRequest, String> {
     tauri::async_runtime::spawn_blocking(move || {
         rest_create_pr(
-            &cwd,
+            cwd.as_str(),
             title,
             body,
             base.unwrap_or_default(),
@@ -1840,12 +1936,16 @@ pub(crate) async fn az_create_pr(
 
 #[tauri::command]
 pub(crate) async fn az_merge_pr(
-    cwd: String,
+    cwd: RepoDir,
     number: i64,
     method: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        rest_merge_pr(&cwd, number, &method.unwrap_or_else(|| "merge".to_string()))
+        rest_merge_pr(
+            cwd.as_str(),
+            number,
+            &method.unwrap_or_else(|| "merge".to_string()),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1858,12 +1958,16 @@ pub(crate) async fn az_merge_pr(
 /// pair already shipped for this feature.
 #[tauri::command]
 pub(crate) async fn az_enable_auto_merge(
-    cwd: String,
+    cwd: RepoDir,
     number: i64,
     method: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        rest_enable_auto_merge(&cwd, number, &method.unwrap_or_else(|| "merge".to_string()))
+        rest_enable_auto_merge(
+            cwd.as_str(),
+            number,
+            &method.unwrap_or_else(|| "merge".to_string()),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1871,73 +1975,90 @@ pub(crate) async fn az_enable_auto_merge(
 
 /// Cancel a queued auto-complete. Takes no method: there is nothing to choose.
 #[tauri::command]
-pub(crate) async fn az_disable_auto_merge(cwd: String, number: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || rest_disable_auto_merge(&cwd, number))
+pub(crate) async fn az_disable_auto_merge(cwd: RepoDir, number: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || rest_disable_auto_merge(cwd.as_str(), number))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_pr_ready(cwd: String, number: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_ready(&cwd, number))
+pub(crate) async fn az_pr_ready(cwd: RepoDir, number: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || rest_pr_ready(cwd.as_str(), number))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Edit a PR's title and/or description (a `None` field is left unchanged).
+/// Azure caps descriptions at 4000 characters and rejects longer ones; its
+/// error message is surfaced as-is.
+#[tauri::command]
+pub(crate) async fn az_pr_edit(
+    cwd: RepoDir,
+    number: i64,
+    title: Option<String>,
+    body: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || rest_pr_edit(cwd.as_str(), number, &title, &body))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_checkout_pr(cwd: String, number: i64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || rest_checkout_pr(&cwd, number))
+pub(crate) async fn az_checkout_pr(cwd: RepoDir, number: i64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || rest_checkout_pr(cwd.as_str(), number))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn az_pr_comments(
-    cwd: String,
+    cwd: RepoDir,
     number: i64,
 ) -> Result<Vec<serde_json::Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_comments(&cwd, number))
+    tauri::async_runtime::spawn_blocking(move || rest_pr_comments(cwd.as_str(), number))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn az_pr_create_comment(
-    cwd: String,
+    cwd: RepoDir,
     number: i64,
     body: String,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_create_comment(&cwd, number, &body))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        rest_pr_create_comment(cwd.as_str(), number, &body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) async fn az_pr_checks(cwd: String, number: i64) -> Result<Vec<CICheck>, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_checks(&cwd, number))
+pub(crate) async fn az_pr_checks(cwd: RepoDir, number: i64) -> Result<Vec<CICheck>, String> {
+    tauri::async_runtime::spawn_blocking(move || rest_pr_checks(cwd.as_str(), number))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn az_pr_reviews(
-    cwd: String,
+    cwd: RepoDir,
     number: i64,
 ) -> Result<Vec<serde_json::Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_pr_reviews(&cwd, number))
+    tauri::async_runtime::spawn_blocking(move || rest_pr_reviews(cwd.as_str(), number))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn az_submit_review(
-    cwd: String,
+    cwd: RepoDir,
     number: i64,
     event: String,
     body: Option<String>,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        rest_submit_review(&cwd, number, &event, &body.unwrap_or_default())
+        rest_submit_review(cwd.as_str(), number, &event, &body.unwrap_or_default())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2011,35 +2132,41 @@ fn rest_delete_like(cwd: &str, pr_number: i64, composite_id: i64) -> Result<(), 
 
 #[tauri::command]
 pub(crate) async fn az_list_likes(
-    cwd: String,
+    cwd: RepoDir,
     pr_number: i64,
     composite_id: i64,
 ) -> Result<Vec<serde_json::Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_list_likes(&cwd, pr_number, composite_id))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        rest_list_likes(cwd.as_str(), pr_number, composite_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn az_add_like(
-    cwd: String,
+    cwd: RepoDir,
     pr_number: i64,
     composite_id: i64,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || rest_add_like(&cwd, pr_number, composite_id))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        rest_add_like(cwd.as_str(), pr_number, composite_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub(crate) async fn az_delete_like(
-    cwd: String,
+    cwd: RepoDir,
     pr_number: i64,
     composite_id: i64,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || rest_delete_like(&cwd, pr_number, composite_id))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        rest_delete_like(cwd.as_str(), pr_number, composite_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ─── Entra ID device flow ───────────────────────────────────────────────────
@@ -2171,6 +2298,7 @@ mod tests {
             state: state.to_string(),
             conclusion: conclusion.to_string(),
             details_url: String::new(),
+            commit_sha: String::new(),
         }
     }
 
@@ -2454,5 +2582,80 @@ mod az_auto_complete_body_tests {
     fn an_unknown_method_falls_back_to_no_fast_forward() {
         let b = az_auto_complete_body(Some("id"), "nonsense");
         assert_eq!(b["completionOptions"]["mergeStrategy"], "noFastForward");
+    }
+}
+
+#[cfg(test)]
+mod az_client_error_tests {
+    use super::{az_policies_unavailable, finalize_json};
+
+    #[test]
+    fn policies_unavailable_on_400_403_404() {
+        for code in [400, 403, 404] {
+            let e = finalize_json(code, r#"{"message":"nope"}"#).unwrap_err();
+            assert!(az_policies_unavailable(&e), "{}", code);
+        }
+    }
+
+    #[test]
+    fn rate_limiting_server_errors_and_network_failures_are_failed_fetches() {
+        for code in [429, 401, 500, 503] {
+            let e = finalize_json(code, "").unwrap_err();
+            assert!(!az_policies_unavailable(&e), "{}", code);
+        }
+        assert!(!az_policies_unavailable("curl: (6) Could not resolve host"));
+    }
+}
+
+#[cfg(test)]
+mod pending_policy_state_tests {
+    use super::{az_build_pr_source_sha, pending_policy_state};
+
+    #[test]
+    fn only_build_policies_stay_queued() {
+        assert_eq!(pending_policy_state(true, "queued"), "queued");
+        assert_eq!(pending_policy_state(false, "queued"), "waiting");
+        assert_eq!(pending_policy_state(false, "in_progress"), "in_progress");
+        assert_eq!(pending_policy_state(false, "completed"), "completed");
+    }
+
+    #[test]
+    fn a_pr_build_reports_the_pr_head_it_ran_for() {
+        let build = serde_json::json!({
+            "sourceVersion": "merge-commit",
+            "triggerInfo": {"pr.number": "7", "pr.sourceSha": "head-sha"}
+        });
+        // Not sourceVersion: that is the merge commit, never the PR's head.
+        assert_eq!(az_build_pr_source_sha(&build), "head-sha");
+        assert_eq!(
+            az_build_pr_source_sha(&serde_json::json!({"sourceVersion": "x"})),
+            ""
+        );
+    }
+}
+
+/// The refusal goes to the interface and its reports: the address of `origin`
+/// may hold a password or a token anywhere.
+#[cfg(test)]
+mod az_origin_tests {
+    use crate::worktree::test_support::TempRepo;
+
+    #[test]
+    fn an_origin_that_is_not_understood_is_not_repeated() {
+        let repo = TempRepo::new();
+        repo.git(&["remote", "add", "origin", "x"]);
+        for address in [
+            "https://user:s3cret@127.0.0.1:9/x",
+            "https://127.0.0.1:9/?private_token=s3cret",
+            "s3cret@127.0.0.1/x",
+        ] {
+            repo.git(&["remote", "set-url", "origin", address]);
+            let refused = super::azure_repo(repo.path.to_str().unwrap()).err();
+            assert_eq!(
+                refused.as_deref(),
+                Some("The address of 'origin' is not an Azure DevOps repository."),
+                "{address}"
+            );
+        }
     }
 }

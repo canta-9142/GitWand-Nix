@@ -21,6 +21,7 @@
 
 use super::curl_util::{auth_header_config, curl_with_status};
 use crate::git::hidden_cmd;
+use crate::repo_registry::RepoDir;
 use crate::types::*;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rayon::prelude::*;
@@ -38,9 +39,7 @@ fn get_bb_creds(cwd: &str) -> Result<(String, String), String> {
     let (workspace, _) = parse_workspace_slug(cwd)?;
     // Try workspace-scoped entry first; fall back to generic workspace key.
     let account_key = workspace.clone();
-    let entry =
-        keyring::Entry::new(BB_SERVICE, &account_key).map_err(|e| format!("keyring: {}", e))?;
-    let stored = entry.get_password().map_err(|_| {
+    let stored = crate::keychain::read(BB_SERVICE, &account_key).map_err(|_| {
         format!(
             "No Bitbucket credentials found for workspace '{workspace}'. \
              Please configure your App Password in Settings > Accounts.",
@@ -105,10 +104,8 @@ fn parse_workspace_slug(cwd: &str) -> Result<(String, String), String> {
     let slug = parts.next().unwrap_or("").to_string();
 
     if workspace.is_empty() || slug.is_empty() {
-        return Err(format!(
-            "Could not parse Bitbucket workspace/slug from remote URL: {}",
-            url
-        ));
+        // The address is not repeated: it may hold a password or a token.
+        return Err("The address of 'origin' is not a Bitbucket repository.".to_string());
     }
     Ok((workspace, slug))
 }
@@ -135,6 +132,26 @@ fn bb_curl_raw(
     curl_with_status(method, url, Some(auth_config), body_json, &[], accept)
 }
 
+/// `bb_curl`'s error for an HTTP ≥ 400 answer. The bare `HTTP <code>` form is
+/// kept as is (other callers match on it); a message carries its code in front.
+fn bb_http_error(status: i32, msg: &str) -> String {
+    if msg.starts_with("HTTP ") {
+        format!("Bitbucket API error: {}", msg)
+    } else {
+        format!("Bitbucket API error: HTTP {}: {}", status, msg)
+    }
+}
+
+/// True for a `bb_curl` error from a 403 or 404 answer.
+fn bb_is_forbidden_or_missing(err: &str) -> bool {
+    [
+        "Bitbucket API error: HTTP 403",
+        "Bitbucket API error: HTTP 404",
+    ]
+    .iter()
+    .any(|p| err.starts_with(p))
+}
+
 /// JSON API call: interprets the `(status, body)` from `bb_curl_raw`.
 ///
 /// HTTP ≥ 400 maps to an error (preferring the JSON `message` field).
@@ -157,7 +174,7 @@ fn bb_curl(
                     .map(String::from)
             })
             .unwrap_or_else(|| format!("HTTP {}", status));
-        return Err(format!("Bitbucket API error: {}", msg));
+        return Err(bb_http_error(status, &msg));
     }
     if body.trim().is_empty() {
         return Ok(serde_json::Value::Null);
@@ -341,6 +358,7 @@ fn bb_pr_to_pr(pr: &serde_json::Value) -> PullRequest {
         // wired into `PullRequestDetail::auto_merge_support` below, for the
         // repo-level "why not" the UI shows instead). Not a wiring gap.
         auto_merge: Default::default(),
+        cross_repo: false,
     }
 }
 
@@ -392,6 +410,7 @@ fn bb_pr_to_detail(pr: &serde_json::Value) -> PullRequestDetail {
         review_comments: 0,
         labels: jlabels(pr, "labels"),
         reviewers,
+        merge_state_status: String::new(),
         mergeable: String::new(),     // Not directly available in v2.10
         checks_status: String::new(), // Bitbucket Pipelines needs a separate call
         // Bitbucket merge permission needs a separate privileges call —
@@ -418,6 +437,99 @@ impl OrElseEmpty for String {
     }
 }
 
+/// Bitbucket's maximum `pagelen` for pull requests.
+const BB_PAGE_SIZE: i64 = 50;
+
+/// Which fixed-size server pages cover the window `[offset, offset + limit)`,
+/// and how many leading items of the first page to drop.
+#[derive(Debug, PartialEq, Eq)]
+struct BbPagePlan {
+    /// `pagelen` to send on every request of this plan.
+    page_size: i64,
+    first_page: i64,
+    last_page: i64,
+    skip: usize,
+}
+
+/// Bitbucket skips `(page - 1) * pagelen` items, so the page size must be the
+/// same on every request; inflating `pagelen` to reach an offset shifts the
+/// window (offset 25, limit 10 used to return items 35..45).
+fn bb_page_plan(offset: i64, limit: i64) -> BbPagePlan {
+    let off = offset.max(0);
+    let limit = limit.max(1);
+    // Common case: the window is page-aligned, so ask for exactly `limit`
+    // items in one page. Otherwise use the server maximum so the window spans
+    // as few pages as possible.
+    let page_size = if limit <= BB_PAGE_SIZE && off % limit == 0 {
+        limit
+    } else {
+        BB_PAGE_SIZE
+    };
+    BbPagePlan {
+        page_size,
+        first_page: off / page_size + 1,
+        last_page: (off + limit - 1) / page_size + 1,
+        skip: (off % page_size) as usize,
+    }
+}
+
+/// Drop `skip` leading items and keep at most `limit`.
+fn bb_select_window(
+    items: Vec<serde_json::Value>,
+    skip: usize,
+    limit: i64,
+) -> Vec<serde_json::Value> {
+    items
+        .into_iter()
+        .skip(skip)
+        .take(limit.max(0) as usize)
+        .collect()
+}
+
+/// Fetch the pages of `plan` in order with `fetch_page` and concatenate their
+/// `values`.
+///
+/// Only the first page is authoritative: its error propagates. Any later page
+/// can only be a continuation, and a page just past the end (the previous one
+/// was exactly full) may come back as an error such as a 404 — so an error, or
+/// a body without `values`, on a later page ends the loop and returns what was
+/// already collected. The loop also stops on a short page, and when a page has
+/// no `next` link (Bitbucket only sends `next` when another page exists).
+fn bb_collect_pages<F>(
+    plan: &BbPagePlan,
+    mut fetch_page: F,
+) -> Result<Vec<serde_json::Value>, String>
+where
+    F: FnMut(i64) -> Result<serde_json::Value, String>,
+{
+    let mut values: Vec<serde_json::Value> = Vec::new();
+    for page in plan.first_page..=plan.last_page {
+        let is_first = page == plan.first_page;
+        let resp = match fetch_page(page) {
+            Ok(resp) => resp,
+            Err(e) if is_first => return Err(e),
+            Err(_) => break,
+        };
+        let arr = match resp.get("values").and_then(|v| v.as_array()) {
+            Some(arr) => arr,
+            None if is_first => {
+                return Err("Unexpected Bitbucket response shape (missing 'values')".to_string())
+            }
+            None => break,
+        };
+        values.extend(arr.iter().cloned());
+        let short = (arr.len() as i64) < plan.page_size;
+        let has_next = resp
+            .get("next")
+            .and_then(|v| v.as_str())
+            .is_some_and(|n| !n.is_empty());
+        if short || !has_next {
+            break; // last page reached
+        }
+    }
+    Ok(values)
+}
+
 // ─── Tauri Commands ────────────────────────────────────────────────────────────
 
 /// List pull requests via Bitbucket REST API v2.
@@ -425,13 +537,13 @@ impl OrElseEmpty for String {
 /// `state` accepts "OPEN" (default), "MERGED", "DECLINED", "ALL".
 #[tauri::command]
 pub(crate) async fn bb_list_prs(
-    cwd: String,
+    cwd: RepoDir,
     state: String,
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<Vec<PullRequest>, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let st = match state.to_uppercase().as_str() {
@@ -441,40 +553,35 @@ pub(crate) async fn bb_list_prs(
         _ => "OPEN",
     };
 
-    let pagelen = limit.unwrap_or(10).max(1);
+    let per_page = limit.unwrap_or(10).max(1);
     let off = offset.unwrap_or(0).max(0);
-    // Bitbucket pages are 1-indexed; compute first page needed.
-    let page = (off / pagelen) + 1;
-    let extra = off % pagelen; // entries to skip within the page
+    let plan = bb_page_plan(off, per_page);
 
-    let url = if st == "ALL" {
-        format!(
-            "{}/pullrequests?state=OPEN&state=MERGED&state=DECLINED&pagelen={}&page={}",
-            repo_api(&workspace, &slug),
-            pagelen + extra,
-            page
-        )
-    } else {
-        format!(
-            "{}/pullrequests?state={}&pagelen={}&page={}",
-            repo_api(&workspace, &slug),
-            st,
-            pagelen + extra,
-            page
-        )
-    };
-
-    let resp = bb_curl("GET", &url, None, &auth_config)?;
-    let values = resp
-        .get("values")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "Unexpected Bitbucket response shape (missing 'values')".to_string())?;
+    // Fixed-size server pages: the server's skip is `(page - 1) * pagelen`, so
+    // the page size must stay constant across every request. Fetch only the
+    // pages that overlap [off, off + per_page), then window the concatenation.
+    let values = bb_collect_pages(&plan, |page| {
+        let url = if st == "ALL" {
+            format!(
+                "{}/pullrequests?state=OPEN&state=MERGED&state=DECLINED&pagelen={}&page={}",
+                repo_api(&workspace, &slug),
+                plan.page_size,
+                page
+            )
+        } else {
+            format!(
+                "{}/pullrequests?state={}&pagelen={}&page={}",
+                repo_api(&workspace, &slug),
+                st,
+                plan.page_size,
+                page
+            )
+        };
+        bb_curl("GET", &url, None, &auth_config)
+    })?;
+    let values = bb_select_window(values, plan.skip, per_page);
 
     let mut prs: Vec<PullRequest> = values.iter().map(bb_pr_to_pr).collect();
-    if extra > 0 {
-        let skip = (extra as usize).min(prs.len());
-        prs.drain(..skip);
-    }
 
     // Colour the sidebar dot from each PR's head-commit build statuses. The list
     // payload carries `source.commit.hash`, so resolve it per PR (no extra PR
@@ -513,9 +620,9 @@ pub(crate) async fn bb_list_prs(
 
 /// Count PRs for a given state.
 #[tauri::command]
-pub(crate) async fn bb_pr_count(cwd: String, state: String) -> Result<i64, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_pr_count(cwd: RepoDir, state: String) -> Result<i64, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let st = match state.to_uppercase().as_str() {
@@ -536,9 +643,9 @@ pub(crate) async fn bb_pr_count(cwd: String, state: String) -> Result<i64, Strin
 
 /// Get detailed PR info.
 #[tauri::command]
-pub(crate) async fn bb_get_pr(cwd: String, pr_id: i64) -> Result<PullRequestDetail, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_get_pr(cwd: RepoDir, pr_id: i64) -> Result<PullRequestDetail, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let url = format!("{}/pullrequests/{}", repo_api(&workspace, &slug), pr_id);
@@ -552,9 +659,9 @@ pub(crate) async fn bb_get_pr(cwd: String, pr_id: i64) -> Result<PullRequestDeta
 
 /// Get the diff of a PR as a unified diff string.
 #[tauri::command]
-pub(crate) async fn bb_pr_diff(cwd: String, pr_id: i64) -> Result<String, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_pr_diff(cwd: RepoDir, pr_id: i64) -> Result<String, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     // Bitbucket /diff endpoint returns plain-text unified diff — not JSON.
@@ -580,22 +687,22 @@ pub(crate) async fn bb_pr_diff(cwd: String, pr_id: i64) -> Result<String, String
 /// `git rev-parse --abbrev-ref HEAD` (mirrors the `glab mr create` convention).
 #[tauri::command]
 pub(crate) async fn bb_create_pr(
-    cwd: String,
+    cwd: RepoDir,
     title: String,
     body: String,
     source_branch: String,
     target_branch: String,
     reviewers: Option<Vec<String>>,
 ) -> Result<PullRequest, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     // Resolve source branch from HEAD if not provided.
     let source_branch = if source_branch.is_empty() {
         let out = hidden_cmd("git")
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&cwd)
+            .current_dir(cwd.as_str())
             .output()
             .map_err(|e| format!("git rev-parse: {}", e))?;
         String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -627,9 +734,9 @@ pub(crate) async fn bb_create_pr(
 ///
 /// `method` accepts "merge" (default), "squash", "fast_forward".
 #[tauri::command]
-pub(crate) async fn bb_merge_pr(cwd: String, pr_id: i64, method: String) -> Result<(), String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_merge_pr(cwd: RepoDir, pr_id: i64, method: String) -> Result<(), String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let merge_strategy = match method.as_str() {
@@ -658,9 +765,9 @@ pub(crate) async fn bb_merge_pr(cwd: String, pr_id: i64, method: String) -> Resu
 /// 1. Fetch the source branch from origin
 /// 2. Switch to it (create tracking branch if needed)
 #[tauri::command]
-pub(crate) async fn bb_checkout_pr(cwd: String, pr_id: i64) -> Result<(), String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_checkout_pr(cwd: RepoDir, pr_id: i64) -> Result<(), String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     // Fetch PR detail to get the source branch name.
@@ -674,15 +781,22 @@ pub(crate) async fn bb_checkout_pr(cwd: String, pr_id: i64) -> Result<(), String
         ));
     }
 
+    checkout_branch(cwd.as_str(), &branch)
+}
+
+/// The git half of `bb_checkout_pr`: fetch the PR's branch, switch to it.
+pub(super) fn checkout_branch(cwd: &str, branch: &str) -> Result<(), String> {
+    // The name comes from the server.
+    crate::stack::meta::validate_branch_name(branch)?;
     // Write guard: fetch + switch mutate refs and the worktree, colliding on
     // `.git/index.lock` with a single-repo view of the same repo. Held across
     // both git ops (the RwLock is non-reentrant — acquire exactly once).
-    let _repo = crate::git::repo_lock::write(&cwd);
+    let _repo = crate::git::repo_lock::write(cwd);
 
     // Fetch the branch.
     let fetch = hidden_cmd("git")
-        .args(["fetch", "origin", &branch])
-        .current_dir(&cwd)
+        .args(["fetch", "origin", &format!("refs/heads/{branch}")])
+        .current_dir(cwd)
         .output()
         .map_err(|e| format!("git fetch: {}", e))?;
     if !fetch.status.success() {
@@ -695,15 +809,15 @@ pub(crate) async fn bb_checkout_pr(cwd: String, pr_id: i64) -> Result<(), String
     // Switch to the branch (--track to set upstream).
     let switch = hidden_cmd("git")
         .args(["switch", "--track", &format!("origin/{}", branch)])
-        .current_dir(&cwd)
+        .current_dir(cwd)
         .output()
         .map_err(|e| format!("git switch: {}", e))?;
 
     if !switch.status.success() {
         // Already on the branch or local branch exists — try a plain switch.
         let switch2 = hidden_cmd("git")
-            .args(["switch", &branch])
-            .current_dir(&cwd)
+            .args(["switch", branch])
+            .current_dir(cwd)
             .output()
             .map_err(|e| format!("git switch: {}", e))?;
         if !switch2.status.success() {
@@ -719,9 +833,9 @@ pub(crate) async fn bb_checkout_pr(cwd: String, pr_id: i64) -> Result<(), String
 
 /// List comments on a PR. Returns raw JSON array for TypeScript parsing.
 #[tauri::command]
-pub(crate) async fn bb_pr_comments(cwd: String, pr_id: i64) -> Result<serde_json::Value, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_pr_comments(cwd: RepoDir, pr_id: i64) -> Result<serde_json::Value, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let url = format!(
@@ -739,12 +853,12 @@ pub(crate) async fn bb_pr_comments(cwd: String, pr_id: i64) -> Result<serde_json
 /// Create a comment on a PR.
 #[tauri::command]
 pub(crate) async fn bb_create_comment(
-    cwd: String,
+    cwd: RepoDir,
     pr_id: i64,
     body: String,
 ) -> Result<serde_json::Value, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let payload = serde_json::json!({ "content": { "raw": body } });
@@ -759,13 +873,13 @@ pub(crate) async fn bb_create_comment(
 /// Update a comment on a PR.
 #[tauri::command]
 pub(crate) async fn bb_update_comment(
-    cwd: String,
+    cwd: RepoDir,
     pr_id: i64,
     comment_id: i64,
     body: String,
 ) -> Result<(), String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let payload = serde_json::json!({ "content": { "raw": body } });
@@ -782,12 +896,12 @@ pub(crate) async fn bb_update_comment(
 /// Delete a comment on a PR.
 #[tauri::command]
 pub(crate) async fn bb_delete_comment(
-    cwd: String,
+    cwd: RepoDir,
     pr_id: i64,
     comment_id: i64,
 ) -> Result<(), String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let url = format!(
@@ -806,11 +920,11 @@ pub(crate) async fn bb_delete_comment(
 /// the frontend `PrReview` interface. Participants with no recorded action are omitted.
 #[tauri::command]
 pub(crate) async fn bb_list_reviews(
-    cwd: String,
+    cwd: RepoDir,
     pr_id: i64,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let url = format!("{}/pullrequests/{}", repo_api(&workspace, &slug), pr_id);
@@ -876,9 +990,9 @@ pub(crate) async fn bb_list_reviews(
 
 /// Approve a PR (current user).
 #[tauri::command]
-pub(crate) async fn bb_approve_pr(cwd: String, pr_id: i64) -> Result<(), String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_approve_pr(cwd: RepoDir, pr_id: i64) -> Result<(), String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let url = format!(
@@ -892,9 +1006,9 @@ pub(crate) async fn bb_approve_pr(cwd: String, pr_id: i64) -> Result<(), String>
 
 /// List files changed in a PR.
 #[tauri::command]
-pub(crate) async fn bb_pr_files(cwd: String, pr_id: i64) -> Result<Vec<String>, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_pr_files(cwd: RepoDir, pr_id: i64) -> Result<Vec<String>, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let url = format!(
@@ -927,8 +1041,12 @@ pub(crate) async fn bb_pr_files(cwd: String, pr_id: i64) -> Result<Vec<String>, 
 
 /// Get the current Bitbucket user (the one whose credentials are stored).
 #[tauri::command]
-pub(crate) async fn bb_current_user(cwd: String) -> Result<String, String> {
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_current_user(cwd: RepoDir) -> Result<String, String> {
+    current_user(cwd.as_str())
+}
+
+fn current_user(cwd: &str) -> Result<String, String> {
+    let (username, app_password) = get_bb_creds(cwd)?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let resp = bb_curl(
@@ -947,9 +1065,9 @@ pub(crate) async fn bb_current_user(cwd: String) -> Result<String, String> {
 
 /// List reviewer candidates (repo members with write access).
 #[tauri::command]
-pub(crate) async fn bb_reviewer_candidates(cwd: String) -> Result<Vec<ReviewerCandidate>, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_reviewer_candidates(cwd: RepoDir) -> Result<Vec<ReviewerCandidate>, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let url = format!(
@@ -998,9 +1116,9 @@ pub(crate) async fn bb_reviewer_candidates(cwd: String) -> Result<Vec<ReviewerCa
 /// List branch names for the repo via the Bitbucket refs API. Follows `next`
 /// page links (capped), deduped, case-insensitively sorted.
 #[tauri::command]
-pub(crate) async fn bb_branches(cwd: String) -> Result<Vec<String>, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_branches(cwd: RepoDir) -> Result<Vec<String>, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     let mut names: Vec<String> = Vec::new();
@@ -1084,9 +1202,9 @@ fn bb_rollup_for_sha(workspace: &str, slug: &str, sha: &str, auth_config: &str) 
 /// Endpoint: GET /2.0/repositories/{ws}/{slug}/commit/{sha}/statuses
 /// The head commit SHA is read from the PR's `source.commit.hash` field.
 #[tauri::command]
-pub(crate) async fn bb_pr_ci_checks(cwd: String, pr_id: i64) -> Result<Vec<CICheck>, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_pr_ci_checks(cwd: RepoDir, pr_id: i64) -> Result<Vec<CICheck>, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     // Step 1: get the PR to find the head commit SHA.
@@ -1099,10 +1217,16 @@ pub(crate) async fn bb_pr_ci_checks(cwd: String, pr_id: i64) -> Result<Vec<CIChe
 
     // Step 2: fetch commit statuses.
     let url = format!(
-        "https://api.bitbucket.org/2.0/repositories/{}/{}/commit/{}/statuses?pagelen=30",
+        "https://api.bitbucket.org/2.0/repositories/{}/{}/commit/{}/statuses?pagelen=100",
         workspace, slug, head_sha
     );
-    let resp = bb_curl("GET", &url, None, &auth_config).unwrap_or(serde_json::Value::Null);
+    // A failure is an error, not "no checks" (the CI tab tells them apart);
+    // 403/404 (statuses not visible to this user) just means none to show.
+    let resp = match bb_curl("GET", &url, None, &auth_config) {
+        Ok(v) => v,
+        Err(e) if bb_is_forbidden_or_missing(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     let values = resp
         .get("values")
         .and_then(|v| v.as_array())
@@ -1137,6 +1261,7 @@ pub(crate) async fn bb_pr_ci_checks(cwd: String, pr_id: i64) -> Result<Vec<CIChe
                         u
                     }
                 },
+                commit_sha: head_sha.clone(),
             }
         })
         .collect();
@@ -1154,9 +1279,18 @@ pub(crate) async fn bb_pr_ci_checks(cwd: String, pr_id: i64) -> Result<Vec<CIChe
 /// Severity mapping: CRITICAL|HIGH → failure, MEDIUM → warning, LOW → notice.
 /// Non-fatal everywhere: no reports → `[]`.
 #[tauri::command]
-pub(crate) fn bb_pr_annotations(cwd: String, pr_id: i64) -> Result<Vec<CIAnnotation>, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_pr_annotations(
+    cwd: RepoDir,
+    pr_id: i64,
+) -> Result<Vec<CIAnnotation>, String> {
+    tauri::async_runtime::spawn_blocking(move || bb_pr_annotations_inner(cwd.as_str(), pr_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn bb_pr_annotations_inner(cwd: &str, pr_id: i64) -> Result<Vec<CIAnnotation>, String> {
+    let (workspace, slug) = parse_workspace_slug(cwd)?;
+    let (username, app_password) = get_bb_creds(cwd)?;
     let auth = basic_auth_config(&username, &app_password);
 
     // 1. Head commit SHA.
@@ -1309,19 +1443,19 @@ fn bb_urlenc(s: &str) -> String {
 
 #[tauri::command]
 pub(crate) async fn bb_list_issues(
-    cwd: String,
+    cwd: RepoDir,
     filter: String,
     limit: Option<i64>,
 ) -> Result<Vec<crate::types::Issue>, String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
     let pagelen = limit.unwrap_or(100).max(1);
 
     // Open Bitbucket issue states are "new" and "open".
     // Resolve "me" once for assigned/created filters.
     let me = match filter.as_str() {
-        "assigned" | "created" => bb_current_user(cwd.clone()).await.unwrap_or_default(),
+        "assigned" | "created" => current_user(cwd.as_str()).unwrap_or_default(),
         _ => String::new(),
     };
     // Build the BIQL query first, then percent-encode the whole `q` value.
@@ -1346,10 +1480,10 @@ pub(crate) async fn bb_list_issues(
         Ok(v) => v,
         // Issue tracker disabled for this repo ⇒ treat as empty, not an error.
         // bb_curl formats 404 as "Bitbucket API error: HTTP 404" (no JSON body)
-        // or "Bitbucket API error: <message>". A repo with the tracker turned
-        // off returns a JSON-bodied 404 whose message mentions the issue
-        // tracker (e.g. "Repository has no issue tracker") and contains neither
-        // "404" nor "not found" — so match that wording too.
+        // or "Bitbucket API error: HTTP 404: <message>" (bb_http_error). A repo
+        // with the tracker turned off returns a JSON-bodied 404 whose message
+        // mentions the issue tracker (e.g. "Repository has no issue tracker");
+        // the wording is matched too.
         Err(e) => {
             let le = e.to_lowercase();
             if e.contains("404") || le.contains("not found") || le.contains("issue track") {
@@ -1371,9 +1505,9 @@ pub(crate) async fn bb_list_issues(
 /// Bitbucket has no native draft concept — the convention is a "Draft: " title
 /// prefix. This command strips it via a PUT update on the PR.
 #[tauri::command]
-pub(crate) async fn bb_convert_draft_to_ready(cwd: String, pr_id: i64) -> Result<(), String> {
-    let (workspace, slug) = parse_workspace_slug(&cwd)?;
-    let (username, app_password) = get_bb_creds(&cwd)?;
+pub(crate) async fn bb_convert_draft_to_ready(cwd: RepoDir, pr_id: i64) -> Result<(), String> {
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
     let auth_config = basic_auth_config(&username, &app_password);
 
     // Step 1: get current title.
@@ -1398,6 +1532,45 @@ pub(crate) async fn bb_convert_draft_to_ready(cwd: String, pr_id: i64) -> Result
     // Step 3: PATCH the title via PUT (Bitbucket uses PUT for PR updates).
     let body = serde_json::json!({ "title": ready_title }).to_string();
     bb_curl("PUT", &pr_url, Some(&body), &auth_config)?;
+    Ok(())
+}
+
+/// Edit a PR's title and/or description (a `None` field is left unchanged).
+///
+/// Bitbucket updates PRs with PUT, and a PUT that omits `reviewers` clears
+/// them — so the current title, description and reviewers are read first and
+/// sent back for whatever the edit does not change.
+#[tauri::command]
+pub(crate) async fn bb_pr_edit(
+    cwd: RepoDir,
+    pr_id: i64,
+    title: Option<String>,
+    body: Option<String>,
+) -> Result<(), String> {
+    super::pr_edit::edit_fields(&title, &body, "description")?;
+    let (workspace, slug) = parse_workspace_slug(cwd.as_str())?;
+    let (username, app_password) = get_bb_creds(cwd.as_str())?;
+    let auth_config = basic_auth_config(&username, &app_password);
+
+    let pr_url = format!("{}/pullrequests/{}", repo_api(&workspace, &slug), pr_id);
+    let pr = bb_curl("GET", &pr_url, None, &auth_config)?;
+    let reviewers: Vec<serde_json::Value> = pr
+        .get("reviewers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|r| serde_json::json!({ "uuid": js(r, "uuid") }))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let payload = serde_json::json!({
+        "title": title.unwrap_or_else(|| js(&pr, "title")),
+        "description": body.unwrap_or_else(|| js(&pr, "description")),
+        "reviewers": reviewers,
+    })
+    .to_string();
+    bb_curl("PUT", &pr_url, Some(&payload), &auth_config)?;
     Ok(())
 }
 
@@ -1470,5 +1643,255 @@ mod bb_auto_merge_tests {
             reason.contains("Merging immediately still works"),
             "the message must say what DOES work, per the forgeUnsupported precedent"
         );
+    }
+}
+
+#[cfg(test)]
+mod bb_page_plan_tests {
+    use super::{bb_collect_pages, bb_page_plan, bb_select_window, BbPagePlan, BB_PAGE_SIZE};
+    use serde_json::json;
+
+    /// Simulate the server: items 0..total in fixed pages of `page_size`, a
+    /// `next` link only when another page exists, and a 404 for a continuation
+    /// page past the end. The first page of a plan is answered with an empty
+    /// page even past the end: what Bitbucket does there is not this fix's
+    /// concern (its error propagates), only continuation pages are.
+    fn server_page(
+        page: i64,
+        first_page: i64,
+        page_size: i64,
+        total: i64,
+    ) -> Result<serde_json::Value, String> {
+        let start = (page - 1) * page_size;
+        if page > first_page && start >= total {
+            return Err("Bitbucket API error: HTTP 404".to_string());
+        }
+        let end = (start + page_size).min(total);
+        let items: Vec<i64> = (start..end.max(start)).collect();
+        let mut body = json!({ "values": items, "pagelen": page_size, "page": page });
+        if end < total {
+            body["next"] = json!(format!("https://api.example/?page={}", page + 1));
+        }
+        Ok(body)
+    }
+
+    fn fetch(offset: i64, limit: i64, total: i64) -> Vec<i64> {
+        let plan = bb_page_plan(offset, limit);
+        let got = bb_collect_pages(&plan, |page| {
+            server_page(page, plan.first_page, plan.page_size, total)
+        })
+        .expect("the first page never fails in the simulated server");
+        bb_select_window(got, plan.skip, limit)
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect()
+    }
+
+    fn expect(offset: i64, limit: i64, total: i64) -> Vec<i64> {
+        (offset..(offset + limit).min(total)).collect()
+    }
+
+    #[test]
+    fn offset_zero() {
+        assert_eq!(
+            bb_page_plan(0, 10),
+            BbPagePlan {
+                page_size: 10,
+                first_page: 1,
+                last_page: 1,
+                skip: 0
+            }
+        );
+        assert_eq!(fetch(0, 10, 500), expect(0, 10, 500));
+    }
+
+    #[test]
+    fn offset_25_limit_10_is_the_reported_case() {
+        assert_eq!(fetch(25, 10, 500), (25..35).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn exact_multiples_of_the_limit_and_of_the_page_size() {
+        for (o, l) in [(10, 10), (20, 10), (50, 50), (100, 25)] {
+            assert_eq!(fetch(o, l, 500), expect(o, l, 500), "off {o} limit {l}");
+        }
+    }
+
+    #[test]
+    fn window_crossing_two_pages() {
+        let plan = bb_page_plan(45, 10);
+        assert_eq!(
+            (plan.page_size, plan.first_page, plan.last_page, plan.skip),
+            (50, 1, 2, 45)
+        );
+        assert_eq!(fetch(45, 10, 500), (45..55).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn limit_larger_than_the_server_maximum_spans_pages() {
+        assert_eq!(fetch(10, 120, 500), expect(10, 120, 500));
+    }
+
+    #[test]
+    fn last_partial_page_and_past_the_end() {
+        assert_eq!(fetch(40, 20, 53), (40..53).collect::<Vec<_>>());
+        assert_eq!(fetch(60, 10, 53), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn every_window_matches_exactly() {
+        for total in [0, 1, 49, 50, 51, 99, 100, 101, 137] {
+            for off in 0..140 {
+                for limit in [1, 7, 10, 25, 50, 51, 120] {
+                    assert_eq!(
+                        fetch(off, limit, total),
+                        expect(off, limit, total),
+                        "total {total} off {off} limit {limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_windows_request_exactly_limit_in_one_page() {
+        for (o, l) in [(0, 10), (10, 10), (30, 10), (0, 50), (50, 50), (75, 25)] {
+            let plan = bb_page_plan(o, l);
+            assert_eq!(plan.page_size, l, "off {o} limit {l}");
+            assert_eq!((plan.first_page, plan.last_page), (o / l + 1, o / l + 1));
+            assert_eq!(plan.skip, 0);
+        }
+    }
+
+    #[test]
+    fn unaligned_or_oversized_windows_use_the_server_maximum() {
+        assert_eq!(bb_page_plan(25, 10).page_size, BB_PAGE_SIZE);
+        assert_eq!(bb_page_plan(0, 120).page_size, BB_PAGE_SIZE);
+    }
+
+    #[test]
+    fn degenerate_inputs_are_clamped() {
+        assert_eq!(bb_page_plan(-5, 0), bb_page_plan(0, 1));
+    }
+
+    #[test]
+    fn window_spanning_two_pages_with_an_exactly_full_first_page_keeps_it() {
+        // offset 45, limit 10 → pages 1..=2 of 50; the list has exactly 50
+        // items, so page 2 is past the end. A server that answers it with an
+        // error must not drop the five valid items of page 1.
+        let plan = bb_page_plan(45, 10);
+        let mut requested = Vec::new();
+        let got = bb_collect_pages(&plan, |page| {
+            requested.push(page);
+            if page == 1 {
+                // Full page that (wrongly or not) still advertises `next`.
+                Ok(json!({ "values": (0..50).collect::<Vec<i64>>(), "next": "https://x/?page=2" }))
+            } else {
+                Err("Bitbucket API error: HTTP 404".to_string())
+            }
+        })
+        .unwrap();
+        assert_eq!(requested, vec![1, 2]);
+        let window: Vec<i64> = bb_select_window(got, plan.skip, 10)
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        assert_eq!(window, (45..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_full_page_without_next_stops_without_requesting_more() {
+        let plan = bb_page_plan(45, 10);
+        let mut requested = Vec::new();
+        let got = bb_collect_pages(&plan, |page| {
+            requested.push(page);
+            Ok(json!({ "values": (0..50).collect::<Vec<i64>>() }))
+        })
+        .unwrap();
+        assert_eq!(requested, vec![1]);
+        assert_eq!(got.len(), 50);
+    }
+
+    #[test]
+    fn an_error_on_the_first_page_propagates() {
+        let plan = bb_page_plan(45, 10);
+        let err = bb_collect_pages(&plan, |_| Err("Bitbucket API error: HTTP 401".to_string()))
+            .unwrap_err();
+        assert_eq!(err, "Bitbucket API error: HTTP 401");
+
+        // Same when the first fetched page is not page 1.
+        let plan = bb_page_plan(95, 10);
+        assert_eq!(plan.first_page, 2);
+        assert!(bb_collect_pages(&plan, |_| Err("boom".to_string())).is_err());
+    }
+
+    #[test]
+    fn a_malformed_first_page_errors_but_a_malformed_later_page_ends_the_loop() {
+        let plan = bb_page_plan(45, 10);
+        assert!(bb_collect_pages(&plan, |_| Ok(json!({ "oops": true }))).is_err());
+
+        let got = bb_collect_pages(&plan, |page| {
+            if page == 1 {
+                Ok(json!({ "values": (0..50).collect::<Vec<i64>>(), "next": "n" }))
+            } else {
+                Ok(json!({ "oops": true }))
+            }
+        })
+        .unwrap();
+        assert_eq!(got.len(), 50);
+    }
+}
+
+#[cfg(test)]
+mod bb_http_error_tests {
+    use super::{bb_http_error, bb_is_forbidden_or_missing};
+
+    #[test]
+    fn keeps_the_bare_form_and_prefixes_messages_with_the_code() {
+        assert_eq!(
+            bb_http_error(404, "HTTP 404"),
+            "Bitbucket API error: HTTP 404"
+        );
+        assert_eq!(
+            bb_http_error(403, "Access denied"),
+            "Bitbucket API error: HTTP 403: Access denied"
+        );
+    }
+
+    #[test]
+    fn forbidden_or_missing_whatever_the_message() {
+        assert!(bb_is_forbidden_or_missing(&bb_http_error(
+            403,
+            "Access denied"
+        )));
+        assert!(bb_is_forbidden_or_missing(&bb_http_error(404, "HTTP 404")));
+        assert!(!bb_is_forbidden_or_missing(&bb_http_error(500, "boom")));
+        assert!(!bb_is_forbidden_or_missing(&bb_http_error(429, "HTTP 429")));
+    }
+}
+
+/// The refusal goes to the interface and its reports: the address of `origin`
+/// may hold a password or a token anywhere.
+#[cfg(test)]
+mod bb_origin_tests {
+    use crate::worktree::test_support::TempRepo;
+
+    #[test]
+    fn an_origin_that_is_not_understood_is_not_repeated() {
+        let repo = TempRepo::new();
+        repo.git(&["remote", "add", "origin", "x"]);
+        for address in [
+            "https://user:s3cret@127.0.0.1:9/x",
+            "https://127.0.0.1:9/?private_token=s3cret",
+            "s3cret@127.0.0.1/x",
+        ] {
+            repo.git(&["remote", "set-url", "origin", address]);
+            let refused = super::parse_workspace_slug(repo.path.to_str().unwrap()).err();
+            assert_eq!(
+                refused.as_deref(),
+                Some("The address of 'origin' is not a Bitbucket repository."),
+                "{address}"
+            );
+        }
     }
 }

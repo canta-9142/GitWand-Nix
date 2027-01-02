@@ -10,6 +10,8 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::ipc::Channel;
 
 use crate::git::safe_repo_path;
+use crate::page::Page;
+use crate::repo_registry::RepoDir;
 use crate::types::RepoChangeEvent;
 
 pub(crate) const EVENT_PATH_CAP: usize = 512;
@@ -41,7 +43,9 @@ pub(crate) fn classify_path(rel: &str) -> Option<&'static str> {
         if inner == "index" {
             return Some("index");
         }
-        if inner == "config" {
+        // `info/exclude` is repo-local ignore rules; reported as "config" so
+        // the tracked-but-ignored check can re-run without a new kind.
+        if inner == "config" || inner == "info/exclude" {
             return Some("config");
         }
         if inner.starts_with("refs/") || inner == "packed-refs" {
@@ -49,7 +53,20 @@ pub(crate) fn classify_path(rel: &str) -> Option<&'static str> {
         }
         if matches!(
             inner,
-            "MERGE_HEAD" | "REBASE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "MERGE_MSG"
+            "MERGE_HEAD"
+                | "REBASE_HEAD"
+                | "CHERRY_PICK_HEAD"
+                | "REVERT_HEAD"
+                | "MERGE_MSG"
+                | "BISECT_LOG"
+                | "BISECT_START"
+                | "BISECT_EXPECTED_REV"
+                | "BISECT_ANCESTORS_OK"
+                | "BISECT_NAMES"
+                | "BISECT_TERMS"
+                | "BISECT_RUN"
+                | "BISECT_HEAD"
+                | "BISECT_FIRST_PARENT"
         ) || inner.starts_with("rebase-merge/")
             || inner.starts_with("rebase-apply/")
         {
@@ -247,6 +264,17 @@ fn broadcast(root: &PathBuf, event: &RepoChangeEvent) {
     }
 }
 
+/// True for an event that only reports a file being read: an open, a read, or
+/// a close without writing. Those never change the repository.
+fn is_read_only(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    match kind {
+        notify::EventKind::Access(AccessKind::Close(AccessMode::Write)) => false,
+        notify::EventKind::Access(_) => true,
+        _ => false,
+    }
+}
+
 /// Drive the debounce/coalesce state machine for one repo's raw `notify`
 /// event stream, calling `emit` for each flushed batch. Extracted from
 /// `ensure_watch` so it is testable with a plain `mpsc` channel and closure,
@@ -304,6 +332,15 @@ fn spawn_coalescer<F>(
 
             match rx.recv_timeout(wait) {
                 Ok(Ok(event)) => {
+                    // A read is not a change (#287). On Linux, notify also
+                    // reports opens and read-only closes (inotify `OPEN`,
+                    // `CLOSE_NOWRITE`): GitWand's own `git log --all` opens
+                    // every ref, and counting that as a `refs` change forced a
+                    // log reload that read the refs again, forever. A finished
+                    // write (`Close(Write)`) is still a change.
+                    if is_read_only(&event.kind) {
+                        continue;
+                    }
                     for p in event.paths {
                         // Classify at push time so noise (object churn,
                         // ignored build dirs) is never stored, not just
@@ -433,29 +470,41 @@ fn ensure_watch(root: &std::path::Path) -> Result<(), String> {
 /// `watch_repo_stop`. Calling this twice on the same repo creates two
 /// independent subscriptions sharing a single OS watcher: this is the
 /// extension point the v4.0 incremental code-graph indexer will use.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn watch_repo_start(
-    webview: tauri::Webview,
-    cwd: String,
+    page: Page,
+    cwd: RepoDir,
     on_change: Channel<RepoChangeEvent>,
 ) -> Result<u64, String> {
-    let root = safe_repo_path(cwd.trim(), ".").map_err(|e| format!("invalid cwd: {e}"))?;
-    if !root.is_dir() {
-        return Err("cwd is not a directory".to_string());
-    }
+    let root = safe_repo_path(cwd.as_str(), ".").map_err(|e| format!("invalid cwd: {e}"))?;
+    subscribe(&page, root, on_change)
+}
 
+/// Watches `root` for `page`. A page replaced meanwhile gets nothing: the
+/// cleanup of its reload (`stop_all_for_webview`) has already run, and no
+/// other would find this subscription.
+fn subscribe(page: &Page, root: PathBuf, chan: Channel<RepoChangeEvent>) -> Result<u64, String> {
     ensure_watch(&root)?;
 
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    lock_subscribers().insert(
-        id,
-        Subscription {
-            root,
-            webview: webview.label().to_string(),
-            chan: on_change,
-        },
-    );
-    Ok(id)
+    {
+        let mut subs = lock_subscribers();
+        // Under the lock the cleanup takes after `page::replaced`.
+        if page.is_current() {
+            let webview = page.webview().to_string();
+            subs.insert(
+                id,
+                Subscription {
+                    root,
+                    webview,
+                    chan,
+                },
+            );
+            return Ok(id);
+        }
+    }
+    release_watch(&root);
+    Err("the page that asked for this watch was reloaded".to_string())
 }
 
 /// Drop a subscription and release the watch reference it held. When the last
@@ -467,12 +516,17 @@ fn drop_subscription(id: u64) {
     let Some(sub) = removed else {
         return; // idempotent: dropping an unknown id is not an error
     };
+    release_watch(&sub.root);
+}
+
+/// Gives back one reference taken by `ensure_watch`.
+fn release_watch(root: &std::path::Path) {
     let mut watches = lock_watches();
-    if let Some(entry) = watches.get_mut(&sub.root) {
+    if let Some(entry) = watches.get_mut(root) {
         entry.subscriber_count = entry.subscriber_count.saturating_sub(1);
         if entry.subscriber_count == 0 {
             entry.stop.store(true, Ordering::Relaxed);
-            watches.remove(&sub.root); // drops the watcher, ends the thread
+            watches.remove(root); // drops the watcher, ends the thread
         }
     }
 }
@@ -484,8 +538,17 @@ pub(crate) fn watch_repo_stop(id: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Drops every subscription: GitWand is quitting.
+pub(crate) fn stop_all() {
+    let ids: Vec<u64> = lock_subscribers().keys().copied().collect();
+    for id in ids {
+        drop_subscription(id);
+    }
+}
+
 /// Reap every subscription opened by a webview. Called from `lib.rs` on
-/// `PageLoadEvent::Started` and on `WindowEvent::Destroyed`.
+/// `PageLoadEvent::Started` and on `WindowEvent::Destroyed`, after
+/// `page::replaced`: a `watch_repo_start` still running then adds none.
 ///
 /// This is the only reliable signal for a *reload* (a Vite full reload in dev,
 /// a `location.reload()`, a crashed-and-restored webview): the old document's
@@ -512,14 +575,43 @@ pub(crate) fn stop_all_for_webview(label: &str) {
 mod tests {
     use super::*;
 
+    /// No parity call reaches it (it needs a webview): its argument is what
+    /// refuses a folder nobody opened.
+    #[test]
+    fn watches_only_an_opened_folder() {
+        let _: fn(Page, RepoDir, Channel<RepoChangeEvent>) -> Result<u64, String> =
+            watch_repo_start;
+    }
+
     #[test]
     fn classifies_git_metadata_paths() {
         assert_eq!(classify_path(".git/HEAD"), Some("head"));
         assert_eq!(classify_path(".git/index"), Some("index"));
         assert_eq!(classify_path(".git/config"), Some("config"));
+        // `.git/info/exclude` is an ignore file: the tracked-but-ignored check
+        // listens for it. Its siblings stay noise.
+        assert_eq!(classify_path(".git/info/exclude"), Some("config"));
+        assert_eq!(classify_path(".git/info/refs"), None);
         assert_eq!(classify_path(".git/refs/heads/main"), Some("refs"));
         assert_eq!(classify_path(".git/packed-refs"), Some("refs"));
         assert_eq!(classify_path(".git/MERGE_HEAD"), Some("mergeState"));
+        for f in [
+            "BISECT_LOG",
+            "BISECT_START",
+            "BISECT_EXPECTED_REV",
+            "BISECT_ANCESTORS_OK",
+            "BISECT_NAMES",
+            "BISECT_TERMS",
+            "BISECT_RUN",
+            "BISECT_HEAD",
+            "BISECT_FIRST_PARENT",
+        ] {
+            assert_eq!(
+                classify_path(&format!(".git/{f}")),
+                Some("mergeState"),
+                "{f}"
+            );
+        }
         assert_eq!(
             classify_path(".git/rebase-merge/head-name"),
             Some("mergeState")
@@ -664,6 +756,70 @@ mod tests {
         assert_eq!(ev.paths.len(), EVENT_PATH_CAP);
         assert!(ev.truncated);
         assert_eq!(ev.kinds, vec!["worktree".to_string()]);
+    }
+
+    /// #287, end to end with the real OS watcher: `git log --all` and
+    /// `git status` only read the repository, so they must produce no event.
+    /// On Linux, inotify reports those opens; without the read filter this
+    /// test sees `refs`/`head`/`index` events. (macOS never reports reads.)
+    #[test]
+    fn reading_a_real_repo_produces_no_event() {
+        use std::process::Command;
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("gw-watch-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+        };
+        run(&dir, &["init", "-q"]);
+        run(&dir, &["config", "user.email", "t@example.com"]);
+        run(&dir, &["config", "user.name", "T"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "init"]);
+        run(&dir, &["branch", "other"]);
+        let root = std::fs::canonicalize(&dir).unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<notify::Event>>();
+        let mut watcher = notify::recommended_watcher(move |res| {
+            let _ = raw_tx.send(res);
+        })
+        .unwrap();
+        watcher
+            .watch(&root, notify::RecursiveMode::Recursive)
+            .unwrap();
+        // Let the setup's own writes drain before the coalescer starts.
+        std::thread::sleep(Duration::from_millis(300));
+        while raw_rx.try_recv().is_ok() {}
+
+        let (evt_tx, evt_rx) = mpsc::channel::<RepoChangeEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_coalescer(root.clone(), Vec::new(), raw_rx, stop.clone(), move |ev| {
+            let _ = evt_tx.send(ev);
+        });
+
+        run(&root, &["log", "--all", "-n5", "--format=%H %D"]);
+        run(
+            &root,
+            &["--no-optional-locks", "status", "--porcelain", "--branch"],
+        );
+        let _ = std::fs::read_to_string(root.join(".git/HEAD")).unwrap();
+
+        let got = evt_rx.recv_timeout(Duration::from_millis(1000));
+        stop.store(true, Ordering::Relaxed);
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            got.is_err(),
+            "reading the repo produced: {:?}",
+            got.map(|e| (e.kinds, e.paths))
+        );
     }
 
     /// End-to-end over a real temp git repo: writing a file must produce a
@@ -912,6 +1068,76 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
     }
 
+    /// #287: on Linux, notify also reports file *opens* and read-only closes
+    /// (inotify `OPEN` / `CLOSE_NOWRITE`). GitWand's own `git log --all` opens
+    /// every ref; treating those reads as `refs`/`head` changes forced a log
+    /// reload, which read the refs again — a self-sustaining loop. A read is
+    /// not a change and must never produce an event.
+    #[test]
+    fn reads_are_not_changes() {
+        use notify::event::{AccessKind, AccessMode};
+        use std::sync::mpsc;
+
+        let root = PathBuf::from("/fake/repo/for/reads/test");
+        let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<notify::Event>>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RepoChangeEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        spawn_coalescer(root.clone(), Vec::new(), raw_rx, stop.clone(), move |ev| {
+            let _ = evt_tx.send(ev);
+        });
+
+        for rel in [
+            ".git/HEAD",
+            ".git/refs/heads/main",
+            ".git/index",
+            "src/a.ts",
+        ] {
+            for kind in [
+                notify::EventKind::Access(AccessKind::Open(AccessMode::Any)),
+                notify::EventKind::Access(AccessKind::Close(AccessMode::Read)),
+                notify::EventKind::Access(AccessKind::Read),
+            ] {
+                let _ = raw_tx.send(Ok(notify::Event::new(kind).add_path(root.join(rel))));
+            }
+        }
+
+        let got = evt_rx.recv_timeout(Duration::from_millis(800));
+        stop.store(true, Ordering::Relaxed);
+        assert!(
+            got.is_err(),
+            "reads produced a change event: {:?}",
+            got.map(|e| e.kinds)
+        );
+    }
+
+    /// The read filter must keep real writes: inotify reports a finished write
+    /// as `CLOSE_WRITE`, which notify maps to `Access(Close(Write))`.
+    #[test]
+    fn a_close_after_write_is_still_a_change() {
+        use notify::event::{AccessKind, AccessMode};
+        use std::sync::mpsc;
+
+        let root = PathBuf::from("/fake/repo/for/close-write/test");
+        let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<notify::Event>>();
+        let (evt_tx, evt_rx) = mpsc::channel::<RepoChangeEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        spawn_coalescer(root.clone(), Vec::new(), raw_rx, stop.clone(), move |ev| {
+            let _ = evt_tx.send(ev);
+        });
+
+        let _ = raw_tx.send(Ok(notify::Event::new(notify::EventKind::Access(
+            AccessKind::Close(AccessMode::Write),
+        ))
+        .add_path(root.join(".git/refs/heads/main"))));
+
+        let got = evt_rx.recv_timeout(Duration::from_millis(800));
+        stop.store(true, Ordering::Relaxed);
+        let ev = got.expect("a close after write must produce an event");
+        assert_eq!(ev.kinds, vec!["refs".to_string()]);
+    }
+
     /// Regression test for Finding 1's raw-batch cap: an event storm that
     /// never reaches the max-wait deadline must still flush once the
     /// pre-coalesce staging batch hits `MAX_RAW_BATCH`, and must report the
@@ -1139,6 +1365,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `watch_repo_start` runs off the main thread: a reload may come before
+    /// its subscription is added, whose cleanup has then already run.
+    #[test]
+    fn a_page_reloaded_meanwhile_leaves_no_watch() {
+        let root = temp_watch_root("reload-race");
+        let label = "reload-race-test";
+        let old = Page::of(label);
+
+        crate::page::replaced(label);
+        stop_all_for_webview(label);
+        subscribe(&old, root.clone(), Channel::new(|_| Ok(()))).unwrap_err();
+        assert!(!lock_watches().contains_key(&root));
+        assert!(!lock_subscribers().values().any(|s| s.webview == label));
+
+        // Added before the reload: its cleanup finds it. The new page's stays.
+        let page = Page::of(label);
+        subscribe(&page, root.clone(), Channel::new(|_| Ok(()))).unwrap();
+        crate::page::replaced(label);
+        stop_all_for_webview(label);
+        assert!(!lock_watches().contains_key(&root));
+        let id = subscribe(&Page::of(label), root.clone(), Channel::new(|_| Ok(()))).unwrap();
+        subscribe(&page, root.clone(), Channel::new(|_| Ok(()))).unwrap_err();
+        assert_eq!(lock_watches().get(&root).unwrap().subscriber_count, 1);
+
+        drop_subscription(id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Regression test for the reload leak: after a webview reloads, the old
     /// document's subscriptions are unreachable (its `onUnmounted` never ran)
     /// yet `Channel::send` still succeeds, so `broadcast` cannot detect them.
@@ -1149,12 +1403,17 @@ mod tests {
         let root = temp_watch_root("reload");
         // Two subscriptions from the document that is about to be replaced,
         // plus one from a second window on the same repo.
-        let stale_a = register_subscription(&root, "main", Channel::new(|_| Ok(())));
-        let stale_b = register_subscription(&root, "main", Channel::new(|_| Ok(())));
-        let other = register_subscription(&root, "second", Channel::new(|_| Ok(())));
+        //
+        // The labels are this test's own. The subscriber registry is
+        // process-wide and tests run in parallel, so reaping a label another
+        // test also uses ("main") would drop that test's subscriptions too:
+        // `broadcast_keeps_a_live_subscriber` failed about 1 run in 40 that way.
+        let stale_a = register_subscription(&root, "reload-test-main", Channel::new(|_| Ok(())));
+        let stale_b = register_subscription(&root, "reload-test-main", Channel::new(|_| Ok(())));
+        let other = register_subscription(&root, "reload-test-second", Channel::new(|_| Ok(())));
         assert_eq!(lock_watches().get(&root).unwrap().subscriber_count, 3);
 
-        stop_all_for_webview("main");
+        stop_all_for_webview("reload-test-main");
 
         assert!(!lock_subscribers().contains_key(&stale_a));
         assert!(!lock_subscribers().contains_key(&stale_b));

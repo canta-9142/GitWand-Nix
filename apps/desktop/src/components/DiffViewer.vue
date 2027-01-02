@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { ref, computed, defineAsyncComponent, nextTick, watch, onMounted, onUnmounted, inject } from "vue";
 import { TOGGLE_GIT_TREE_KEY } from "../composables/branchPickerBridge";
+import { useTypedDraft } from "../utils/unsavedWork";
 import type { GitDiff, DiffLine } from "../utils/backend";
+import { lineKeyFor } from "../utils/diffLineKey";
 import { useI18n } from "../composables/useI18n";
+import { useTheme } from "../composables/useTheme";
 import type { DiffMode } from "../utils/diffMode";
 import { detectLanguage, highlightLine } from "../utils/highlight";
 import { safeHtml } from "../composables/useSafeHtml";
@@ -49,8 +52,13 @@ const props = withDefaults(
    * MergeEditor.
    */
   editable?: boolean;
+  /**
+   * Show the file-history button. Default true; a host that cannot open a file
+   * history (Files mode of a workspace) turns it off.
+   */
+  fileHistory?: boolean;
   }>(),
-  { findings: () => [] },
+  { findings: () => [], fileHistory: true },
 );
 
 const emit = defineEmits<{
@@ -101,6 +109,9 @@ const CodeEditor = defineAsyncComponent(() => import("./CodeEditor.vue"));
 
 const editingHunkIdx = ref<number | null>(null);
 const editDraft = ref("");
+/** The hunk as it is, which the box opens with. */
+const editStart = ref("");
+useTypedDraft(() => editingHunkIdx.value !== null && editDraft.value !== editStart.value);
 const editError = ref<string | null>(null);
 
 /** Editing is possible at all: parent opted in, inline mode, a real path. */
@@ -113,7 +124,7 @@ function startHunkEdit(hunkIdx: number) {
   const hunk = props.diff?.hunks[hunkIdx];
   if (!hunk) return;
   editError.value = null;
-  editDraft.value = hunkPostImage(hunk);
+  editDraft.value = editStart.value = hunkPostImage(hunk);
   editingHunkIdx.value = hunkIdx;
 }
 
@@ -147,19 +158,11 @@ function confirmHunkEdit() {
  *  — LEFT/RIGHT on the same line number never merge. */
 const findingsByLine = computed(() => annotationsByLine(props.findings.map(fromFinding)));
 
-/** Which `${side}:${line}` key a diff line is anchored at. Deleted lines
- *  only have an old-side line number (LEFT); added/context lines are keyed
- *  on the new-side line number (RIGHT) — matching the "new-file line
- *  number" convention `usePrPreReview`'s prompt asks the model for. */
-function lineKeyFor(dl: DiffLine): string {
-  return dl.type === "delete" ? `LEFT:${dl.oldLineNo}` : `RIGHT:${dl.newLineNo}`;
-}
-
 /** Findings anchored on this diff line, or `[]` for a line with none — an
  *  orphan finding (line not present in this diff) simply never matches any
  *  key, so it renders nothing rather than throwing. */
 function findingsForLine(dl: DiffLine): LineAnnotation[] {
-  return findingsByLine.value.get(lineKeyFor(dl)) ?? [];
+  return findingsByLine.value.get(lineKeyFor(dl) ?? "") ?? [];
 }
 
 const FINDING_SEVERITY_LABEL_KEY: Record<string, "commitReview.severityRisk" | "commitReview.severitySuggestion" | "commitReview.severityNit"> = {
@@ -205,7 +208,7 @@ function scrollToFinding(line: number, side: "LEFT" | "RIGHT") {
   el?.scrollIntoView({ block: "center" });
 }
 
-defineExpose({ scrollToFinding });
+defineExpose({ scrollToFinding, editing: computed(() => editingHunkIdx.value !== null) });
 
 const hasContent = computed(() => {
   return props.diff && props.diff.hunks.length > 0;
@@ -591,11 +594,17 @@ function drawMinimap() {
     const visibleRatio = contentArea.clientHeight / contentArea.scrollHeight;
     const vpY = ratio * containerHeight;
     const vpH = Math.max(visibleRatio * containerHeight, 10);
-    ctx.fillStyle = "rgba(255, 255, 255, 0.12)";
+    // Tint with the theme's text color: light over the dark theme, dark over
+    // the light one (a white tint vanishes on the light minimap background).
+    const tint = getComputedStyle(canvas).getPropertyValue("--color-text").trim() || "#ffffff";
+    ctx.fillStyle = tint;
+    ctx.strokeStyle = tint;
+    ctx.globalAlpha = 0.12;
     ctx.fillRect(0, vpY, MINIMAP_WIDTH, vpH);
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
+    ctx.globalAlpha = 0.2;
     ctx.lineWidth = 1;
     ctx.strokeRect(0.5, vpY + 0.5, MINIMAP_WIDTH - 1, vpH - 1);
+    ctx.globalAlpha = 1;
   }
 }
 
@@ -633,6 +642,8 @@ function onMinimapMouseDown(e: MouseEvent) {
 
 // Redraw minimap on diff change or scroll
 watch(allLineTypes, () => nextTick(drawMinimap));
+// The viewport tint follows the theme; repaint when it flips.
+watch(useTheme().theme, () => nextTick(drawMinimap));
 
 function onDiffScroll() {
   drawMinimap();
@@ -696,7 +707,7 @@ function onDiffScroll() {
         </button>
         <!-- File history button -->
         <button
-          v-if="filePath"
+          v-if="filePath && fileHistory"
           class="diff-history-btn"
           @click="emit('open-file-history', filePath!)"
           :title="t('diff.fileHistory')"
@@ -779,7 +790,7 @@ function onDiffScroll() {
                     `diff-line--${il.line.type}`,
                     { 'diff-line--selected': selectable && isLineSelected(hunkIdx, il.origIdx) },
                   ]"
-                  :data-line-key="lineKeyFor(il.line)"
+                  :data-line-key="lineKeyFor(il.line) ?? undefined"
                 >
                   <td v-if="selectable" class="line-check">
                     <input
@@ -1367,11 +1378,12 @@ function onDiffScroll() {
 }
 
 .line-content {
+  vertical-align: top;
   padding: 0 12px;
   font-size: var(--text-base);
-  white-space: pre;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* Never truncate code: soft-wrap long lines, keep indentation. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .diff-line--add .line-content {
@@ -1404,9 +1416,8 @@ function onDiffScroll() {
   width: calc(50% - 60px);
   padding: 0 8px;
   font-size: var(--text-base);
-  white-space: pre;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .sbs-gutter {

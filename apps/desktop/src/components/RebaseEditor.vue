@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import { useI18n } from "../composables/useI18n";
+import { isTyped, useTypedDraft } from "../utils/unsavedWork";
 import {
   useInteractiveRebase,
   getPendingSplitAtHead,
@@ -260,6 +261,15 @@ function pickAction(index: number, action: RebaseAction) {
 const editingIndex = ref<number | null>(null);
 const editMessage = ref("");
 
+/** A message written for a rebase not started yet: once it runs, git holds them. */
+useTypedDraft(
+  () =>
+    !rebase.progress.value?.inProgress &&
+    rebase.todoEntries.value.some(
+      (e, i) => e.action === "reword" && isTyped(i === editingIndex.value ? editMessage.value : e.newMessage ?? "", e.message),
+    ),
+);
+
 function startReword(index: number) {
   window.getSelection()?.removeAllRanges();
   rebase.setAction(index, "reword");
@@ -493,6 +503,11 @@ const hasTodo = computed(
           {{ t('rebase.abort') }}
         </button>
       </div>
+      <!-- The footer (and its error line) only exists with a todo list, which a
+           rebase resumed from another flow doesn't have — surface failures here. -->
+      <div v-if="inProgress && rebase.error.value" class="rb-error-box">
+        {{ rebase.error.value }}
+      </div>
 
       <!-- Base selection -->
       <template v-if="showBasePicker && !inProgress">
@@ -552,7 +567,7 @@ const hasTodo = computed(
                 :title="t('rebase.aiSquashHint')"
                 @click="handleSquashSuggest"
               >
-                <span v-if="isSuggestingSquash" class="rb-ai-label">
+                <span v-if="isSuggestingSquash" class="rb-ai-label ai-loading">
                   <span class="rb-ai-spinner" aria-hidden="true"></span>
                   {{ t('rebase.aiSquashApplying') }}
                 </span>

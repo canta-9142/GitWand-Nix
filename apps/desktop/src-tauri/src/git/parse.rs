@@ -1,11 +1,12 @@
 use crate::git::cmd::git_cmd;
+use crate::repo_registry::RepoDir;
 use crate::types::{
     BlameLine, DiffHunk, DiffLine, FileLogEntry, FolderDiffNode, GhIssueRaw, GhPrDetailRaw,
     GhPrRaw, GhPrStatusCheck, Issue, MonorepoPackage, PullRequest, PullRequestDetail,
-    RawFileChange, RepoTreeNode, ShortlogEntry,
+    RawFileChange, ShortlogEntry,
 };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Aggregate a PR's individual status checks into a single rollup state.
 ///
@@ -54,14 +55,225 @@ pub(crate) fn rollup_status_checks(checks: &[GhPrStatusCheck]) -> String {
     }
 }
 
+/// Parse a unified-diff hunk header `@@ -a[,b] +c[,d] @@ …` into
+/// `(old_start, old_count, new_start, new_count)`. An omitted count means 1
+/// (unified-diff convention). Unparsable fields fall back to 0 / 1, the
+/// behavior of the inline parsers this helper replaced.
+pub(crate) fn parse_hunk_header(line: &str) -> (i32, i32, i32, i32) {
+    let mut old_start = 0;
+    let mut old_count = 1;
+    let mut new_start = 0;
+    let mut new_count = 1;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() >= 3 {
+        let old_range = parts[1].strip_prefix('-').unwrap_or("0");
+        let new_range = parts[2].strip_prefix('+').unwrap_or("0");
+
+        if let Some(comma_idx) = old_range.find(',') {
+            old_start = old_range[..comma_idx].parse().unwrap_or(0);
+            old_count = old_range[comma_idx + 1..].parse().unwrap_or(1);
+        } else {
+            old_start = old_range.parse().unwrap_or(0);
+        }
+
+        if let Some(comma_idx) = new_range.find(',') {
+            new_start = new_range[..comma_idx].parse().unwrap_or(0);
+            new_count = new_range[comma_idx + 1..].parse().unwrap_or(1);
+        } else {
+            new_start = new_range.parse().unwrap_or(0);
+        }
+    }
+    (old_start, old_count, new_start, new_count)
+}
+
+/// Kind of a line inside a hunk body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HunkLineKind {
+    Add,
+    Delete,
+    Context,
+}
+
+/// Tracks how many old/new lines of the current hunk body are still
+/// expected, from the counts in its `@@` header.
+///
+/// This is what tells a file header (`--- a/x`, `+++ b/x`) apart from a hunk
+/// line whose *content* starts with `--` or `++` — a removed SQL comment
+/// `-- note` is the diff line `--- note`. While the body is active, a line is
+/// classified purely by its first character; only once the header's counts
+/// are used up do `---`/`+++` mean file headers again.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct HunkBody {
+    old_left: i32,
+    new_left: i32,
+    /// Combined-diff hunk (`@@@ … @@@`, from `diff --cc`): its header counts
+    /// are per parent and its lines carry one prefix column per parent, so
+    /// the counts cannot bound it. It lasts until the next `diff ` line.
+    unbounded: bool,
+}
+
+impl HunkBody {
+    pub(crate) fn new(old_count: i32, new_count: i32) -> Self {
+        Self {
+            old_left: old_count.max(0),
+            new_left: new_count.max(0),
+            unbounded: false,
+        }
+    }
+
+    /// Body for the hunk opened by `header`: counted for a regular `@@`
+    /// header, unbounded for a combined `@@@` one.
+    pub(crate) fn for_header(header: &str, old_count: i32, new_count: i32) -> Self {
+        if header.starts_with("@@@") {
+            Self {
+                old_left: 0,
+                new_left: 0,
+                unbounded: true,
+            }
+        } else {
+            Self::new(old_count, new_count)
+        }
+    }
+
+    /// Body for the hunk opened by the `@@` line `header`, its counts parsed
+    /// from it (`hunkBodyFromHeader` in packages/core).
+    pub(crate) fn from_header(header: &str) -> Self {
+        let (_, old_count, _, new_count) = parse_hunk_header(header);
+        Self::for_header(header, old_count, new_count)
+    }
+
+    /// Classify one body line and consume it from the counts. `None` once
+    /// the body is exhausted, or for a line that is not a hunk line
+    /// (`\ No newline at end of file`, or `""` when it cannot be context).
+    ///
+    /// Blank context lines: git writes one as `" "`, but as `""` with
+    /// `diff.suppressBlankEmpty=true`. While counts remain on BOTH sides, `""`
+    /// is therefore a context line; outside a hunk, or once either count is
+    /// used up, it is ignored. The bound is what keeps this from creating
+    /// phantom context lines (AGENTS.md "Diff Parsing"). Same rule as
+    /// `classifyHunkLine` in packages/core/src/hunk-body.ts.
+    ///
+    /// Strict counts: an add needs a new-side line left, a delete an old-side
+    /// one, a context line both. A hunk whose header undercounts its body ends
+    /// there, so a following `--- a/x` header is read as a header (fails
+    /// closed), not as a deletion.
+    pub(crate) fn classify(&mut self, line: &str) -> Option<HunkLineKind> {
+        if self.unbounded {
+            // Combined diff: no usable counts, first character only.
+            return if line.starts_with('+') {
+                Some(HunkLineKind::Add)
+            } else if line.starts_with('-') {
+                Some(HunkLineKind::Delete)
+            } else if line.starts_with(' ') {
+                Some(HunkLineKind::Context)
+            } else {
+                None
+            };
+        }
+        if line.starts_with('+') {
+            if self.new_left <= 0 {
+                return None;
+            }
+            self.new_left -= 1;
+            Some(HunkLineKind::Add)
+        } else if line.starts_with('-') {
+            if self.old_left <= 0 {
+                return None;
+            }
+            self.old_left -= 1;
+            Some(HunkLineKind::Delete)
+        } else if line.starts_with(' ') || line.is_empty() {
+            if self.old_left <= 0 || self.new_left <= 0 {
+                return None;
+            }
+            self.old_left -= 1;
+            self.new_left -= 1;
+            Some(HunkLineKind::Context)
+        } else {
+            None
+        }
+    }
+}
+
+/// Append one classified body line to `hunk`, advancing the line numbers.
+pub(crate) fn push_hunk_line(
+    hunk: &mut DiffHunk,
+    kind: HunkLineKind,
+    line: &str,
+    cr: bool,
+    old_line_no: &mut i32,
+    new_line_no: &mut i32,
+) {
+    // `""` is a (blank) context line too — see `HunkBody::classify`.
+    let content = line.get(1..).unwrap_or("").to_string();
+    match kind {
+        HunkLineKind::Add => {
+            hunk.lines.push(DiffLine {
+                r#type: "add".to_string(),
+                content,
+                old_line_no: None,
+                new_line_no: Some(*new_line_no),
+                cr,
+                no_newline: false,
+            });
+            *new_line_no += 1;
+        }
+        HunkLineKind::Delete => {
+            hunk.lines.push(DiffLine {
+                r#type: "delete".to_string(),
+                content,
+                old_line_no: Some(*old_line_no),
+                new_line_no: None,
+                cr,
+                no_newline: false,
+            });
+            *old_line_no += 1;
+        }
+        HunkLineKind::Context => {
+            hunk.lines.push(DiffLine {
+                r#type: "context".to_string(),
+                content,
+                old_line_no: Some(*old_line_no),
+                new_line_no: Some(*new_line_no),
+                cr,
+                no_newline: false,
+            });
+            *old_line_no += 1;
+            *new_line_no += 1;
+        }
+    }
+}
+
 pub(crate) fn parse_diff_hunks(stdout: &str) -> (Vec<DiffHunk>, Option<String>) {
     let mut hunks: Vec<DiffHunk> = Vec::new();
     let mut current_hunk: Option<DiffHunk> = None;
+    let mut body = HunkBody::default();
     let mut old_line_no = 0i32;
     let mut new_line_no = 0i32;
     let mut detected_status: Option<String> = None;
 
-    for line in stdout.lines() {
+    // `split_terminator`, not `lines()`: the same lines, but the `\r` of a CRLF
+    // file is noted before it is dropped.
+    for raw in stdout.split_terminator('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let cr = line.len() != raw.len();
+        // Inside a hunk body, classify by first character only: content may
+        // start with `--`/`++` (see `HunkBody`).
+        if let Some(ref mut hunk) = current_hunk {
+            if let Some(kind) = body.classify(line) {
+                push_hunk_line(hunk, kind, line, cr, &mut old_line_no, &mut new_line_no);
+                continue;
+            }
+            // `\ No newline at end of file` (translated by some gits: only the
+            // first character is fixed) is about the line before it.
+            if line.starts_with('\\') {
+                if let Some(last) = hunk.lines.last_mut() {
+                    last.no_newline = true;
+                }
+                continue;
+            }
+        }
+
         if line.starts_with("new file mode") {
             detected_status = Some("added".to_string());
             continue;
@@ -73,33 +285,10 @@ pub(crate) fn parse_diff_hunks(stdout: &str) -> (Vec<DiffHunk>, Option<String>) 
             }
 
             let header = line.to_string();
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let mut old_start = 0;
-            let mut old_count = 1;
-            let mut new_start = 0;
-            let mut new_count = 1;
-
-            if parts.len() >= 3 {
-                let old_range = parts[1].strip_prefix('-').unwrap_or("0");
-                let new_range = parts[2].strip_prefix('+').unwrap_or("0");
-
-                if let Some(comma_idx) = old_range.find(',') {
-                    old_start = old_range[..comma_idx].parse().unwrap_or(0);
-                    old_count = old_range[comma_idx + 1..].parse().unwrap_or(1);
-                } else {
-                    old_start = old_range.parse().unwrap_or(0);
-                }
-
-                if let Some(comma_idx) = new_range.find(',') {
-                    new_start = new_range[..comma_idx].parse().unwrap_or(0);
-                    new_count = new_range[comma_idx + 1..].parse().unwrap_or(1);
-                } else {
-                    new_start = new_range.parse().unwrap_or(0);
-                }
-            }
-
+            let (old_start, old_count, new_start, new_count) = parse_hunk_header(line);
             old_line_no = old_start;
             new_line_no = new_start;
+            body = HunkBody::for_header(line, old_count, new_count);
 
             current_hunk = Some(DiffHunk {
                 header,
@@ -109,35 +298,13 @@ pub(crate) fn parse_diff_hunks(stdout: &str) -> (Vec<DiffHunk>, Option<String>) 
                 new_count,
                 lines: Vec::new(),
             });
-        } else if let Some(ref mut hunk) = current_hunk {
-            if line.starts_with('+') && !line.starts_with("+++") {
-                hunk.lines.push(DiffLine {
-                    r#type: "add".to_string(),
-                    content: line[1..].to_string(),
-                    old_line_no: None,
-                    new_line_no: Some(new_line_no),
-                });
-                new_line_no += 1;
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                hunk.lines.push(DiffLine {
-                    r#type: "delete".to_string(),
-                    content: line[1..].to_string(),
-                    old_line_no: Some(old_line_no),
-                    new_line_no: None,
-                });
-                old_line_no += 1;
-            } else if let Some(stripped) = line.strip_prefix(' ') {
-                let content = stripped.to_string();
-                hunk.lines.push(DiffLine {
-                    r#type: "context".to_string(),
-                    content,
-                    old_line_no: Some(old_line_no),
-                    new_line_no: Some(new_line_no),
-                });
-                old_line_no += 1;
-                new_line_no += 1;
-            }
+        } else if line.starts_with("diff ") {
+            // A new file section: its `---`/`+++` headers are not part of
+            // the previous hunk, even if that hunk's counts were off.
+            body = HunkBody::default();
         }
+        // Anything else outside an active body (`--- a/x`, `+++ b/x`,
+        // `index …`, `\ No newline at end of file`) is not a hunk line.
     }
 
     if let Some(hunk) = current_hunk.take() {
@@ -306,8 +473,26 @@ pub(crate) fn parse_numstat_z(s: &str) -> HashMap<String, (u32, u32, bool)> {
     result
 }
 
-pub(crate) fn folder_diff_args(ref_a: &str, ref_b: &str) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
+/// Whether git could read `arg` as a path outside the repository. Such a one
+/// makes `git diff` compare any two files, as with `--no-index`.
+pub(crate) fn leaves_repository(arg: &str) -> bool {
+    arg.starts_with(['/', '\\'])
+        || std::path::Path::new(arg).is_absolute()
+        || arg.split(['/', '\\']).any(|c| c == "..")
+}
+
+/// Refuses a revision git would read as an option, or as a path outside the
+/// repository.
+pub(crate) fn check_revision(rev: &str) -> Result<(), String> {
+    if rev.starts_with('-') || leaves_repository(rev) {
+        return Err(format!("not a revision: {rev}"));
+    }
+    Ok(())
+}
+
+/// The revisions of a folder diff, placed where git reads nothing else.
+pub(crate) fn folder_diff_args(ref_a: &str, ref_b: &str) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = vec!["--end-of-options".to_string()];
     let a = ref_a.trim();
     let b = ref_b.trim();
     if a.is_empty() && b.is_empty() {
@@ -318,7 +503,11 @@ pub(crate) fn folder_diff_args(ref_a: &str, ref_b: &str) -> Vec<String> {
         args.push(a.to_string());
         args.push(b.to_string());
     }
-    args
+    for rev in &args[1..] {
+        check_revision(rev)?;
+    }
+    args.push("--".to_string());
+    Ok(args)
 }
 
 pub(crate) fn sort_node(node: &mut FolderDiffNode) {
@@ -415,61 +604,6 @@ pub(crate) fn insert_change(root: &mut FolderDiffNode, change: &RawFileChange) {
     insert_segments(root, &segments, 0, total, "", change);
 }
 
-/// Insert a single repo-relative path into the tree, creating intermediate
-/// folder nodes as needed. Mirrors `insert_change` but for a plain path
-/// list (no diff status/stat fields).
-pub(crate) fn insert_repo_path(root: &mut RepoTreeNode, path: &str) {
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
-        return;
-    }
-    insert_repo_segments(root, &segments, 0, "");
-}
-
-fn insert_repo_segments(node: &mut RepoTreeNode, segments: &[&str], idx: usize, parent_path: &str) {
-    let seg = segments[idx];
-    let full_path = if parent_path.is_empty() {
-        seg.to_string()
-    } else {
-        format!("{}/{}", parent_path, seg)
-    };
-    let is_last = idx + 1 == segments.len();
-
-    let child_idx = match node.children.iter().position(|c| c.name == seg) {
-        Some(p) => p,
-        None => {
-            node.children.push(RepoTreeNode {
-                path: full_path.clone(),
-                name: seg.to_string(),
-                kind: if is_last { "file" } else { "folder" }.to_string(),
-                children: Vec::new(),
-            });
-            node.children.len() - 1
-        }
-    };
-
-    if !is_last {
-        insert_repo_segments(&mut node.children[child_idx], segments, idx + 1, &full_path);
-    }
-}
-
-/// Sort a repo tree node's children folders-first, then alphabetically —
-/// same ordering as `sort_node`, on `RepoTreeNode`.
-pub(crate) fn sort_repo_tree(node: &mut RepoTreeNode) {
-    node.children.sort_by(|a, b| {
-        let a_is_folder = a.kind == "folder";
-        let b_is_folder = b.kind == "folder";
-        match (a_is_folder, b_is_folder) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        }
-    });
-    for c in node.children.iter_mut() {
-        sort_repo_tree(c);
-    }
-}
-
 pub(crate) fn parse_file_log_output(raw: &str) -> Vec<FileLogEntry> {
     let sep = "---END---";
     let mut entries = Vec::new();
@@ -483,12 +617,60 @@ pub(crate) fn parse_file_log_output(raw: &str) -> Vec<FileLogEntry> {
             continue;
         }
         entries.push(FileLogEntry {
+            path: None,
             hash_full: parts[0].trim().to_string(),
             hash: parts[1].trim().to_string(),
             author: parts[2].trim().to_string(),
             date: parts[3].trim().to_string(),
             message: parts[4].trim().to_string(),
             body: parts
+                .get(5)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        });
+    }
+    entries
+}
+
+/// `--format` for the `--follow` file logs, read by `parse_file_log_named`.
+/// Each commit opens with `\x01`, its fields are separated by `\x1f` and
+/// closed by `\x1e`; with `-z --name-only`, git then writes the file's name at
+/// that commit as a NUL-terminated token. Control characters, so neither a
+/// commit message nor a file name realistically contains them — NUL, the one
+/// separator a name could never hold, ends the name.
+pub(crate) const FILE_LOG_NAMED_FORMAT: &str =
+    "--format=%x01%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1f%b%x1e";
+
+/// Parse `git log --follow -z --name-only` run with `FILE_LOG_NAMED_FORMAT`.
+/// Mirrors `parseFileLogNamed` in dev-server.mjs.
+pub(crate) fn parse_file_log_named(raw: &str) -> Vec<FileLogEntry> {
+    let mut entries = Vec::new();
+    for record in raw.split('\x01') {
+        // The header ends at the first `\x1e` after the five field separators
+        // (the name that follows may itself hold a `\x1e`).
+        let Some(body_start) = record.match_indices('\x1f').nth(4).map(|(i, _)| i) else {
+            continue;
+        };
+        let Some(end) = record[body_start..].find('\x1e').map(|i| body_start + i) else {
+            continue;
+        };
+        let fields: Vec<&str> = record[..end].splitn(6, '\x1f').collect();
+        // Then git writes NUL, one `\n`, and the name up to NUL — exactly
+        // that, so a name that itself starts with `\n` survives. A merge
+        // commit lists no name.
+        let rest = &record[end + 1..];
+        let rest = rest.strip_prefix('\0').unwrap_or(rest);
+        let rest = rest.strip_prefix('\n').unwrap_or(rest);
+        let name = rest.split('\0').next().unwrap_or("");
+        let path = (!name.is_empty()).then(|| name.to_string());
+        entries.push(FileLogEntry {
+            path,
+            hash_full: fields[0].trim().to_string(),
+            hash: fields[1].trim().to_string(),
+            author: fields[2].trim().to_string(),
+            date: fields[3].trim().to_string(),
+            message: fields[4].trim().to_string(),
+            body: fields
                 .get(5)
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default(),
@@ -537,6 +719,7 @@ pub(crate) fn gh_pr_detail_raw_to_detail(r: GhPrDetailRaw) -> PullRequestDetail 
         labels,
         reviewers,
         mergeable: r.mergeable.unwrap_or_default(),
+        merge_state_status: r.merge_state_status.unwrap_or_default().to_uppercase(),
         checks_status,
         // Filled in by the caller (gh_pr_detail) via a `gh repo view`
         // viewerPermission lookup — `gh pr view` doesn't carry it.
@@ -609,6 +792,7 @@ pub(crate) fn gh_pr_raw_to_pr(r: GhPrRaw) -> PullRequest {
         auto_merge: crate::commands::gh::gh_auto_merge_state(&serde_json::json!({
             "autoMergeRequest": r.auto_merge_request
         })),
+        cross_repo: r.is_cross_repository,
     }
 }
 
@@ -839,38 +1023,77 @@ pub(crate) fn guess_mime_from_ext(path: &str) -> &'static str {
     }
 }
 
+/// The folder name a clone of `url` gets: its last segment, one `.git` suffix
+/// removed. A backslash separates too: on Windows, `x/..\\..\\y` would
+/// otherwise be one name that leaves the chosen folder. Mirrored by
+/// `repoNameFromUrl` in `utils/cloneName.ts` and in the dev-server.
 pub(crate) fn repo_name_from_url(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
-    if trimmed.is_empty() {
-        return None;
-    }
-    let last = trimmed.rsplit(['/', ':']).next()?;
-    if last.is_empty() {
-        None
-    } else {
-        Some(last.to_string())
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let name = trimmed.rsplit(['/', '\\', ':']).next()?;
+    let only_dots = name.chars().all(|c| c == '.' || c == ' ');
+    (!only_dots).then(|| name.to_string())
+}
+
+#[cfg(test)]
+mod repo_name_tests {
+    use super::repo_name_from_url;
+
+    #[test]
+    fn repo_name_from_url_cases() {
+        for (url, name) in [
+            ("https://github.com/org/repo.git", Some("repo")),
+            ("https://github.com/org/repo/", Some("repo")),
+            ("git@github.com:org/repo.git", Some("repo")),
+            ("git@host:repo", Some("repo")),
+            ("C:\\src\\repo", Some("repo")),
+            ("https://h/x/foo.git.git", Some("foo.git")),
+            ("https://h/x/.github", Some(".github")),
+            ("https://h/x/.git.git", Some(".git")),
+            ("https://h/x/..\\.vscode\\extensions\\evil", Some("evil")),
+            ("https://h/x\\.GIT", Some(".GIT")),
+            ("https://h/x/..", None),
+            ("https://h/x/. .", None),
+            ("https://h/x/.git", None),
+            ("  ", None),
+        ] {
+            assert_eq!(repo_name_from_url(url).as_deref(), name, "{url}");
+        }
     }
 }
 
+/// `file`, a path in the opened folder, when it exists and `RepoDir::file`
+/// allows it. That is what hides the untracked files of a home-level
+/// repository below: package folders only pass `safe_repo_path`, which knows
+/// nothing of git, and are listed for a file they hold (a `go.work` names its
+/// own). Most folders have no such file, and `RepoDir::file` starts git in a
+/// home-level repository: whether it exists is asked first. An untracked file
+/// gets the same answer as none.
+pub(crate) fn shown_file(dir: &RepoDir, file: &Path) -> Option<PathBuf> {
+    let rel = file.to_str()?;
+    dir.path_in_commits(rel).ok().filter(|path| path.exists())?;
+    dir.file(rel).ok()
+}
+
 pub(crate) fn find_workspace_packages(
-    cwd: &str,
+    dir: &RepoDir,
     config_content: &str,
     manager: &str,
 ) -> Vec<MonorepoPackage> {
     match manager {
-        "cargo" => find_cargo_packages(cwd, config_content),
-        "go" => find_go_packages(cwd, config_content),
-        "nx" => find_nx_packages(cwd, config_content),
+        "cargo" => find_cargo_packages(dir, config_content),
+        "go" => find_go_packages(dir, config_content),
+        "nx" => find_nx_packages(dir, config_content),
         // turbo defers package layout to package.json workspaces
-        "turbo" => find_npm_workspace_packages(cwd, config_content),
-        _ => find_npm_or_pnpm_packages(cwd, config_content, manager),
+        "turbo" => find_npm_workspace_packages(dir, config_content),
+        _ => find_npm_or_pnpm_packages(dir, config_content, manager),
     }
 }
 
 // ─── pnpm / npm / yarn / turbo ────────────────────────────────────────────
 
 fn find_npm_or_pnpm_packages(
-    cwd: &str,
+    dir: &RepoDir,
     config_content: &str,
     manager: &str,
 ) -> Vec<MonorepoPackage> {
@@ -888,12 +1111,12 @@ fn find_npm_or_pnpm_packages(
         globs = extract_npm_workspace_globs(config_content);
     }
 
-    expand_npm_globs(cwd, &globs)
+    expand_npm_globs(dir, &globs)
 }
 
-fn find_npm_workspace_packages(cwd: &str, config_content: &str) -> Vec<MonorepoPackage> {
+fn find_npm_workspace_packages(dir: &RepoDir, config_content: &str) -> Vec<MonorepoPackage> {
     let globs = extract_npm_workspace_globs(config_content);
-    expand_npm_globs(cwd, &globs)
+    expand_npm_globs(dir, &globs)
 }
 
 /// Extract glob patterns from a package.json `"workspaces"` array (flat or
@@ -942,15 +1165,15 @@ fn extract_npm_workspace_globs(content: &str) -> Vec<String> {
 
 /// Expand a list of `packages/*`-style glob patterns into `MonorepoPackage`
 /// entries by enumerating subdirectories containing a `package.json`.
-fn expand_npm_globs(cwd: &str, globs: &[String]) -> Vec<MonorepoPackage> {
+fn expand_npm_globs(dir: &RepoDir, globs: &[String]) -> Vec<MonorepoPackage> {
     use crate::git::cmd::safe_repo_path;
-    let cwd_path = std::path::Path::new(cwd);
+    let cwd_path = std::path::Path::new(dir.as_str());
     let mut packages = Vec::new();
 
     for pattern in globs {
         let base_pattern = pattern.replace("/*", "").replace("/**", "");
         // Security: validate the pattern-derived path stays inside cwd.
-        let base_dir = match safe_repo_path(cwd, &base_pattern) {
+        let base_dir = match safe_repo_path(dir.as_str(), &base_pattern) {
             Ok(p) => p,
             Err(_) => continue,
         };
@@ -958,8 +1181,7 @@ fn expand_npm_globs(cwd: &str, globs: &[String]) -> Vec<MonorepoPackage> {
             if let Ok(entries) = std::fs::read_dir(&base_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    let pkg_json_path = path.join("package.json");
-                    if pkg_json_path.exists() {
+                    if let Some(pkg_json_path) = shown_file(dir, &path.join("package.json")) {
                         if let Ok(pkg_content) = std::fs::read_to_string(&pkg_json_path) {
                             let name = extract_json_string(&pkg_content, "name")
                                 .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
@@ -992,9 +1214,9 @@ fn expand_npm_globs(cwd: &str, globs: &[String]) -> Vec<MonorepoPackage> {
 /// Parses `members = [...]` (possibly multi-line) and `exclude = [...]`,
 /// then glob-expands each member pattern, reads each member's `Cargo.toml`
 /// for `[package] name` / `version`. No `toml` crate — pure line scanning.
-pub(crate) fn find_cargo_packages(cwd: &str, toml_content: &str) -> Vec<MonorepoPackage> {
+pub(crate) fn find_cargo_packages(dir: &RepoDir, toml_content: &str) -> Vec<MonorepoPackage> {
     use crate::git::cmd::safe_repo_path;
-    let cwd_path = std::path::Path::new(cwd);
+    let cwd_path = std::path::Path::new(dir.as_str());
 
     let members = parse_toml_string_array(toml_content, "members");
     let exclude = parse_toml_string_array(toml_content, "exclude");
@@ -1003,18 +1225,17 @@ pub(crate) fn find_cargo_packages(cwd: &str, toml_content: &str) -> Vec<Monorepo
 
     for pattern in &members {
         // Glob-expand: patterns like "crates/*" or "packages/foo"
-        let dirs = expand_cargo_glob(cwd, pattern);
+        let dirs = expand_cargo_glob(dir, pattern);
         for dir_rel in dirs {
             if exclude.contains(&dir_rel) {
                 continue;
             }
             // Security: validate path
-            let abs = match safe_repo_path(cwd, &dir_rel) {
+            let abs = match safe_repo_path(dir.as_str(), &dir_rel) {
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            let member_toml = abs.join("Cargo.toml");
-            if member_toml.exists() {
+            if let Some(member_toml) = shown_file(dir, &abs.join("Cargo.toml")) {
                 let (name, version) = if let Ok(content) = std::fs::read_to_string(&member_toml) {
                     let n = parse_toml_scalar(&content, "name").unwrap_or_else(|| {
                         abs.file_name()
@@ -1047,13 +1268,13 @@ pub(crate) fn find_cargo_packages(cwd: &str, toml_content: &str) -> Vec<Monorepo
 /// Expand a single Cargo workspace glob pattern (e.g. `crates/*`) to a list
 /// of repo-relative directory paths that actually exist. Supports one-level
 /// `*` only (sufficient for all common workspace layouts).
-fn expand_cargo_glob(cwd: &str, pattern: &str) -> Vec<String> {
+fn expand_cargo_glob(dir: &RepoDir, pattern: &str) -> Vec<String> {
     use crate::git::cmd::safe_repo_path;
     if pattern.contains('*') {
         let base = pattern.replace("/*", "").replace('*', "");
         // Security: validate the pattern-derived base stays inside cwd before
         // any is_dir()/read_dir() syscall — mirrors expand_npm_globs.
-        let base_dir = match safe_repo_path(cwd, &base) {
+        let base_dir = match safe_repo_path(dir.as_str(), &base) {
             Ok(p) => p,
             Err(_) => return Vec::new(),
         };
@@ -1083,7 +1304,7 @@ fn expand_cargo_glob(cwd: &str, pattern: &str) -> Vec<String> {
         results
     } else {
         // Literal path — validate before the is_dir() probe.
-        let abs = match safe_repo_path(cwd, pattern) {
+        let abs = match safe_repo_path(dir.as_str(), pattern) {
             Ok(p) => p,
             Err(_) => return Vec::new(),
         };
@@ -1211,8 +1432,8 @@ pub(crate) fn parse_toml_string_array(content: &str, key: &str) -> Vec<String> {
 // ─── go.work ──────────────────────────────────────────────────────────────
 
 /// Parse `use (...)` and `use ./x` directives from a `go.work` file.
-pub(crate) fn find_go_packages(cwd: &str, go_work_content: &str) -> Vec<MonorepoPackage> {
-    let cwd_path = std::path::Path::new(cwd);
+pub(crate) fn find_go_packages(dir: &RepoDir, go_work_content: &str) -> Vec<MonorepoPackage> {
+    let cwd_path = std::path::Path::new(dir.as_str());
     let mut packages = Vec::new();
 
     // Two forms:
@@ -1234,14 +1455,14 @@ pub(crate) fn find_go_packages(cwd: &str, go_work_content: &str) -> Vec<Monorepo
                 continue;
             }
             if !trimmed.is_empty() && !trimmed.starts_with("//") {
-                if let Some(pkg) = go_work_dir_to_package(cwd, cwd_path, trimmed) {
+                if let Some(pkg) = go_work_dir_to_package(dir, cwd_path, trimmed) {
                     packages.push(pkg);
                 }
             }
         } else if let Some(rest) = trimmed.strip_prefix("use ") {
-            let dir = rest.trim();
-            if !dir.starts_with('(') {
-                if let Some(pkg) = go_work_dir_to_package(cwd, cwd_path, dir) {
+            let used = rest.trim();
+            if !used.starts_with('(') {
+                if let Some(pkg) = go_work_dir_to_package(dir, cwd_path, used) {
                     packages.push(pkg);
                 }
             }
@@ -1253,20 +1474,20 @@ pub(crate) fn find_go_packages(cwd: &str, go_work_content: &str) -> Vec<Monorepo
 }
 
 fn go_work_dir_to_package(
-    cwd: &str,
+    dir: &RepoDir,
     cwd_path: &std::path::Path,
-    dir: &str,
+    used: &str,
 ) -> Option<MonorepoPackage> {
     use crate::git::cmd::safe_repo_path;
     // Normalise: `./foo` → `foo`, `./` → `.` → skip
-    let rel = dir.trim_start_matches("./");
+    let rel = used.trim_start_matches("./");
     let rel = if rel.is_empty() { "." } else { rel };
     // Skip the root module
     if rel == "." {
         return None;
     }
     // Security check
-    let abs = safe_repo_path(cwd, rel).ok()?;
+    let abs = safe_repo_path(dir.as_str(), rel).ok()?;
     if !abs.is_dir() {
         return None;
     }
@@ -1289,9 +1510,9 @@ fn go_work_dir_to_package(
 
 /// Scan `apps/` and `libs/` directories (respecting `workspaceLayout` in
 /// `nx.json`) for subdirectories containing a `project.json` or `package.json`.
-pub(crate) fn find_nx_packages(cwd: &str, nx_json_content: &str) -> Vec<MonorepoPackage> {
+pub(crate) fn find_nx_packages(dir: &RepoDir, nx_json_content: &str) -> Vec<MonorepoPackage> {
     use crate::git::cmd::safe_repo_path;
-    let cwd_path = std::path::Path::new(cwd);
+    let cwd_path = std::path::Path::new(dir.as_str());
 
     // Detect custom layout dirs from nx.json
     let apps_dir =
@@ -1308,7 +1529,7 @@ pub(crate) fn find_nx_packages(cwd: &str, nx_json_content: &str) -> Vec<Monorepo
     let mut packages = Vec::new();
 
     for dir_name in &scan_dirs {
-        let dir_abs = match safe_repo_path(cwd, dir_name) {
+        let dir_abs = match safe_repo_path(dir.as_str(), dir_name) {
             Ok(p) => p,
             Err(_) => continue,
         };
@@ -1321,33 +1542,20 @@ pub(crate) fn find_nx_packages(cwd: &str, nx_json_content: &str) -> Vec<Monorepo
                 if !path.is_dir() {
                     continue;
                 }
-                let has_project_json = path.join("project.json").exists();
-                let has_pkg_json = path.join("package.json").exists();
-                if !has_project_json && !has_pkg_json {
+                let project_json = shown_file(dir, &path.join("project.json"));
+                let pkg_json = shown_file(dir, &path.join("package.json"));
+                let Some(named_by) = project_json.as_ref().or(pkg_json.as_ref()) else {
                     continue;
-                }
-                let name = if has_project_json {
-                    // Try to read name from project.json
-                    std::fs::read_to_string(path.join("project.json"))
-                        .ok()
-                        .and_then(|c| extract_json_string(&c, "name"))
-                        .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string())
-                } else if has_pkg_json {
-                    std::fs::read_to_string(path.join("package.json"))
-                        .ok()
-                        .and_then(|c| extract_json_string(&c, "name"))
-                        .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string())
-                } else {
-                    entry.file_name().to_string_lossy().to_string()
                 };
-                let version = if has_pkg_json {
-                    std::fs::read_to_string(path.join("package.json"))
-                        .ok()
-                        .and_then(|c| extract_json_string(&c, "version"))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
+                let value = |file: &Path, key: &str| {
+                    let content = std::fs::read_to_string(file).ok()?;
+                    extract_json_string(&content, key)
                 };
+                let name = value(named_by, "name")
+                    .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
+                let version = pkg_json
+                    .and_then(|file| value(&file, "version"))
+                    .unwrap_or_default();
                 let rel_path = path
                     .strip_prefix(cwd_path)
                     .map(|p| p.to_string_lossy().to_string())
@@ -1383,9 +1591,12 @@ pub(crate) fn has_unresolved_conflicts(cwd: &str) -> bool {
         .current_dir(cwd)
         .output()
         .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|l| matches!(l.get(..2), Some("UU" | "AA" | "UD" | "DU" | "AU" | "UA")))
+            String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+                matches!(
+                    l.get(..2),
+                    Some("DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")
+                )
+            })
         })
         .unwrap_or(false)
 }
@@ -1395,7 +1606,6 @@ pub(crate) fn has_unresolved_conflicts(cwd: &str) -> bool {
 #[cfg(test)]
 mod workspace_detection_tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1421,11 +1631,13 @@ mod workspace_detection_tests {
             let dir = std::env::temp_dir()
                 .join(format!("gitwand-ws-test-{}-{}-{}-{}", label, pid, n, nanos));
             std::fs::create_dir_all(&dir).unwrap();
+            let init = git_cmd().args(["init", "-q"]).current_dir(&dir).status();
+            assert!(init.unwrap().success());
             TempDir { path: dir }
         }
 
-        fn cwd(&self) -> &str {
-            self.path.to_str().unwrap()
+        fn opened(&self) -> RepoDir {
+            RepoDir::opened_for_test(&self.path)
         }
 
         fn write(&self, rel: &str, content: &str) {
@@ -1467,7 +1679,7 @@ version = "0.2.0"
         );
 
         let content = std::fs::read_to_string(dir.path.join("Cargo.toml")).unwrap();
-        let pkgs = find_cargo_packages(dir.cwd(), &content);
+        let pkgs = find_cargo_packages(&dir.opened(), &content);
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"foo"), "expected 'foo' in {:?}", names);
         assert!(names.contains(&"bar"), "expected 'bar' in {:?}", names);
@@ -1509,7 +1721,7 @@ members = ["packages/alpha", "packages/beta"]
         );
 
         let content = std::fs::read_to_string(dir.path.join("Cargo.toml")).unwrap();
-        let pkgs = find_cargo_packages(dir.cwd(), &content);
+        let pkgs = find_cargo_packages(&dir.opened(), &content);
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"alpha"));
         assert!(names.contains(&"beta"));
@@ -1536,7 +1748,7 @@ exclude = ["crates/skip"]
         );
 
         let content = std::fs::read_to_string(dir.path.join("Cargo.toml")).unwrap();
-        let pkgs = find_cargo_packages(dir.cwd(), &content);
+        let pkgs = find_cargo_packages(&dir.opened(), &content);
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"keep"));
         assert!(
@@ -1550,7 +1762,7 @@ exclude = ["crates/skip"]
         let dir = TempDir::new("cargo-bad");
         // Cargo.toml that looks like a workspace but is actually malformed JSON-in-TOML
         let content = "[workspace\nmembers = [\n";
-        let pkgs = find_cargo_packages(dir.cwd(), content);
+        let pkgs = find_cargo_packages(&dir.opened(), content);
         assert!(
             pkgs.is_empty(),
             "malformed manifest should yield empty packages"
@@ -1566,7 +1778,7 @@ exclude = ["crates/skip"]
         dir.write("cmd/api/main.go", "package main");
         dir.write("pkg/shared/lib.go", "package shared");
 
-        let pkgs = find_go_packages(dir.cwd(), go_work);
+        let pkgs = find_go_packages(&dir.opened(), go_work);
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"api"), "expected 'api' in {:?}", names);
         assert!(
@@ -1587,7 +1799,7 @@ exclude = ["crates/skip"]
         dir.write("services/auth/main.go", "package main");
         dir.write("services/catalog/main.go", "package main");
 
-        let pkgs = find_go_packages(dir.cwd(), go_work);
+        let pkgs = find_go_packages(&dir.opened(), go_work);
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"auth"));
         assert!(names.contains(&"catalog"));
@@ -1600,7 +1812,7 @@ exclude = ["crates/skip"]
         let go_work = "go 1.21\nuse ./\nuse ./sub\n";
         dir.write("sub/main.go", "package main");
 
-        let pkgs = find_go_packages(dir.cwd(), go_work);
+        let pkgs = find_go_packages(&dir.opened(), go_work);
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].name, "sub");
     }
@@ -1609,7 +1821,7 @@ exclude = ["crates/skip"]
     fn go_work_missing_dir_yields_no_entry() {
         let dir = TempDir::new("go-missing");
         let go_work = "go 1.21\nuse ./doesnotexist\n";
-        let pkgs = find_go_packages(dir.cwd(), go_work);
+        let pkgs = find_go_packages(&dir.opened(), go_work);
         assert!(pkgs.is_empty());
     }
 
@@ -1623,7 +1835,7 @@ exclude = ["crates/skip"]
         dir.write("libs/ui/project.json", r#"{"name":"ui-lib"}"#);
 
         let content = std::fs::read_to_string(dir.path.join("nx.json")).unwrap();
-        let pkgs = find_nx_packages(dir.cwd(), &content);
+        let pkgs = find_nx_packages(&dir.opened(), &content);
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"web"), "expected 'web' in {:?}", names);
         assert!(
@@ -1644,7 +1856,7 @@ exclude = ["crates/skip"]
         dir.write("shared/core/project.json", r#"{"name":"core"}"#);
 
         let content = std::fs::read_to_string(dir.path.join("nx.json")).unwrap();
-        let pkgs = find_nx_packages(dir.cwd(), &content);
+        let pkgs = find_nx_packages(&dir.opened(), &content);
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"api"), "expected 'api' in {:?}", names);
         assert!(names.contains(&"core"), "expected 'core' in {:?}", names);
@@ -1660,7 +1872,7 @@ exclude = ["crates/skip"]
         );
 
         let content = std::fs::read_to_string(dir.path.join("nx.json")).unwrap();
-        let pkgs = find_nx_packages(dir.cwd(), &content);
+        let pkgs = find_nx_packages(&dir.opened(), &content);
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(
             names.contains(&"@acme/dashboard"),
@@ -1689,7 +1901,7 @@ exclude = ["crates/skip"]
         );
 
         let pkg_content = std::fs::read_to_string(dir.path.join("package.json")).unwrap();
-        let pkgs = find_workspace_packages(dir.cwd(), &pkg_content, "turbo");
+        let pkgs = find_workspace_packages(&dir.opened(), &pkg_content, "turbo");
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert!(names.contains(&"web"));
         assert!(names.contains(&"utils"));
@@ -1715,7 +1927,7 @@ exclude = ["crates/skip"]
         );
 
         let content = std::fs::read_to_string(dir.path.join("Cargo.toml")).unwrap();
-        let pkgs = find_cargo_packages(dir.cwd(), &content);
+        let pkgs = find_cargo_packages(&dir.opened(), &content);
         assert!(!pkgs.is_empty(), "cargo should detect mylib");
         assert_eq!(pkgs[0].name, "mylib");
     }
@@ -1733,10 +1945,9 @@ exclude = ["crates/skip"]
             "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\n",
         );
 
-        let info = tauri::async_runtime::block_on(crate::commands::ops::detect_monorepo(
-            dir.cwd().to_string(),
-        ))
-        .expect("detect_monorepo should not error");
+        let info =
+            tauri::async_runtime::block_on(crate::commands::ops::detect_monorepo(dir.opened()))
+                .expect("detect_monorepo should not error");
 
         assert!(info.is_monorepo, "should be detected as a monorepo");
         assert_eq!(
@@ -1773,37 +1984,6 @@ members = [
             parse_toml_scalar(toml, "version"),
             Some("0.3.1".to_string())
         );
-    }
-}
-
-#[cfg(test)]
-mod repo_tree_tests {
-    use super::*;
-
-    #[test]
-    fn builds_nested_folders_and_sorts_folders_first() {
-        let mut root = RepoTreeNode {
-            path: String::new(),
-            name: String::new(),
-            kind: "folder".to_string(),
-            children: Vec::new(),
-        };
-        insert_repo_path(&mut root, "src/main.rs");
-        insert_repo_path(&mut root, "README.md");
-        insert_repo_path(&mut root, "src/lib.rs");
-        sort_repo_tree(&mut root);
-
-        assert_eq!(root.children.len(), 2);
-        assert_eq!(root.children[0].name, "src");
-        assert_eq!(root.children[0].kind, "folder");
-        assert_eq!(root.children[1].name, "README.md");
-        assert_eq!(root.children[1].kind, "file");
-
-        let src = &root.children[0];
-        assert_eq!(src.children.len(), 2);
-        assert_eq!(src.children[0].name, "lib.rs");
-        assert_eq!(src.children[0].path, "src/lib.rs");
-        assert_eq!(src.children[1].name, "main.rs");
     }
 }
 
@@ -2028,5 +2208,171 @@ mod remote_provider_tests {
             parse_remote_owner_repo("git@origin.cursor.com:acme/checkout.git"),
             ("acme".to_string(), "checkout".to_string())
         );
+    }
+}
+
+/// `parse_diff_hunks` must classify a hunk line by its first character only,
+/// bounded by the `@@` counts: a removed `-- x` (diff line `--- x`) or an
+/// added `++x` (diff line `+++x`) is content, not a file header.
+#[cfg(test)]
+mod diff_hunk_tests {
+    use super::*;
+
+    fn kinds(h: &DiffHunk) -> Vec<(&str, &str)> {
+        h.lines
+            .iter()
+            .map(|l| (l.r#type.as_str(), l.content.as_str()))
+            .collect()
+    }
+
+    fn text(lines: &[&str]) -> String {
+        let mut s = lines.join("\n");
+        s.push('\n');
+        s
+    }
+
+    #[test]
+    fn keeps_lines_starting_with_dash_dash_and_plus_plus() {
+        let out = text(&[
+            "diff --git a/q.sql b/q.sql",
+            "index 1..2 100644",
+            "--- a/q.sql",
+            "+++ b/q.sql",
+            "@@ -1,3 +1,3 @@",
+            " a",
+            "--- old comment",
+            "+++x",
+            " b",
+        ]);
+        let (hunks, _) = parse_diff_hunks(&out);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            kinds(&hunks[0]),
+            [
+                ("context", "a"),
+                ("delete", "-- old comment"),
+                ("add", "++x"),
+                ("context", "b"),
+            ]
+        );
+        assert_eq!(hunks[0].lines[3].old_line_no, Some(3));
+        assert_eq!(hunks[0].lines[3].new_line_no, Some(3));
+    }
+
+    #[test]
+    fn headers_of_a_following_file_are_not_hunk_lines() {
+        let out = text(&[
+            "diff --git a/a b/a",
+            "--- a/a",
+            "+++ b/a",
+            "@@ -1 +1 @@",
+            "-x",
+            "+y",
+            "\\ No newline at end of file",
+            "diff --git a/b b/b",
+            "--- a/b",
+            "+++ b/b",
+            "@@ -0,0 +1,2 @@",
+            "+--- c",
+            "++++ d",
+        ]);
+        let (hunks, _) = parse_diff_hunks(&out);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(kinds(&hunks[0]), [("delete", "x"), ("add", "y")]);
+        assert_eq!(kinds(&hunks[1]), [("add", "--- c"), ("add", "+++ d")]);
+    }
+
+    #[test]
+    fn empty_line_is_context_only_while_both_counts_remain() {
+        // `diff.suppressBlankEmpty=true` prints a blank context line as "".
+        let (hunks, _) =
+            parse_diff_hunks(&text(&["@@ -1,4 +1,2 @@", " a", "", "-x", "", "-y", ""]));
+        // " a" and "" exhaust the new side: the second "" cannot be context,
+        // and the trailing "" after the body is not a hunk line either.
+        assert_eq!(
+            kinds(&hunks[0]),
+            [
+                ("context", "a"),
+                ("context", ""),
+                ("delete", "x"),
+                ("delete", "y")
+            ]
+        );
+        assert_eq!(hunks[0].lines[1].old_line_no, Some(2));
+        assert_eq!(hunks[0].lines[1].new_line_no, Some(2));
+        assert_eq!(hunks[0].lines[3].old_line_no, Some(4));
+    }
+
+    #[test]
+    fn strict_counts_do_not_take_a_header_for_a_deletion_once_the_old_side_is_done() {
+        // The header overcounts the new side; the next file's `--- a/b`
+        // follows with no `diff --git` line. The old side is used up, so it
+        // is not a deletion (fails closed), and the next `@@` opens hunk 2.
+        let out = text(&[
+            "--- a/a",
+            "+++ b/a",
+            "@@ -1 +1,3 @@",
+            "-x",
+            "+y",
+            "--- a/b",
+            "@@ -1,2 +1,1 @@",
+            "-p",
+            "-q",
+            "+r",
+            "+s",
+        ]);
+        let (hunks, _) = parse_diff_hunks(&out);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(kinds(&hunks[0]), [("delete", "x"), ("add", "y")]);
+        // Second hunk: one add allowed — `+s` overflows and is dropped.
+        assert_eq!(
+            kinds(&hunks[1]),
+            [("delete", "p"), ("delete", "q"), ("add", "r")]
+        );
+    }
+
+    #[test]
+    fn strict_counts_per_side() {
+        let mut body = HunkBody::from_header("@@ -1,1 +1,2 @@");
+        assert_eq!(body.classify("-a"), Some(HunkLineKind::Delete));
+        // Old side used up: neither a delete nor a context line fits.
+        assert_eq!(body.classify("-b"), None);
+        assert_eq!(body.classify(" c"), None);
+        assert_eq!(body.classify(""), None);
+        assert_eq!(body.classify("+d"), Some(HunkLineKind::Add));
+        assert_eq!(body.classify("+e"), Some(HunkLineKind::Add));
+        assert_eq!(body.classify("+f"), None);
+    }
+
+    #[test]
+    fn empty_line_outside_a_hunk_is_ignored() {
+        let (hunks, _) = parse_diff_hunks(&text(&["", "@@ -1 +1 @@", "-a", "+b", "", ""]));
+        assert_eq!(kinds(&hunks[0]), [("delete", "a"), ("add", "b")]);
+    }
+
+    #[test]
+    fn combined_diff_hunk_is_not_cut_short_by_its_counts() {
+        // `diff --cc` headers carry one range per parent; the body is not
+        // bounded by them and lasts until the next `diff ` line.
+        let out = text(&[
+            "diff --cc f",
+            "--- a/f",
+            "+++ b/f",
+            "@@@ -1,1 -1,1 +1,5 @@@",
+            "++<<<<<<< HEAD",
+            " +ours",
+            "++=======",
+            "+ theirs",
+            "++>>>>>>> other",
+        ]);
+        let (hunks, _) = parse_diff_hunks(&out);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].lines.len(), 5);
+    }
+
+    #[test]
+    fn header_without_counts_means_one_line() {
+        assert_eq!(parse_hunk_header("@@ -3 +4 @@ fn x"), (3, 1, 4, 1));
+        assert_eq!(parse_hunk_header("@@ -0,0 +1,2 @@"), (0, 0, 1, 2));
     }
 }

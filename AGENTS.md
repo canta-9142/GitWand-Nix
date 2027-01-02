@@ -1,7 +1,10 @@
 # AGENTS.md — GitWand AI Agent Rules
 
 This file is read by all AI agents (Claude, Codex, Cursor, etc.) working on this repository.
-Follow every rule below exactly. When in doubt, ask rather than guess.
+These rules bind every change. Instructions given in the current conversation come
+first; the security rules below hold unless the maintainer names the exception. Settle
+reversible doubts yourself and report them. Ask before anything irreversible or
+published, and when a doubt changes the scope.
 
 ---
 
@@ -37,9 +40,47 @@ Command::new("git").args(["checkout", &branch_name])
 
 ### Never bypass `safe_repo_path()`
 
-`apps/desktop/src-tauri/src/lib.rs` contains `safe_repo_path()` which guards
-against path-traversal attacks. Every file-system operation on user-supplied
-paths must go through this function. Do not inline your own path validation.
+`safe_repo_path()` (`apps/desktop/src-tauri/src/git/cmd.rs`) guards against
+path-traversal attacks: it keeps a relative path inside a folder. Every
+file-system operation on user-supplied paths must go through this function. Do
+not inline your own path validation.
+
+### A command that takes a folder takes a `RepoDir`
+
+`safe_repo_path()` says nothing about the folder itself. The backend works only
+in repositories the user opened through a native window, listed in the registry
+(`src-tauri/src/repo_registry.rs`). Every command declares `cwd: RepoDir`, never
+`cwd: String`: its body cannot run on a folder that was not opened.
+
+- Working directory: `cwd.as_str()`. A file: `cwd.file(rel)`, or
+  `cwd.file_to_write(rel)` before a write. They call `safe_repo_path()`, refuse
+  git's own folder, and in a home-level repository accept only files git tracks.
+  `cwd.given()` only when the frontend has to match the path it sent.
+- A list of folders is checked folder by folder: a refused one keeps its row,
+  with the refusal in `error`.
+- The dev-server checks `cwd`, in the query and the JSON body, before any route
+  runs (`devRepoGate.mjs`), with the same `repo-not-opened: <canonical path>`. A
+  route needs no check of its own unless it reads a file (`openedFileOf`).
+- A place `git worktree list` gives may hold another repository now. Before running
+  git, a hook or a signal there: `guard::listed`, `linked_worktree`, or
+  `is_worktree_of` (`checkStillLinked` / `isWorktreeOf` in the dev-server).
+- Two guards list what is left: `ipc_guard_tests.rs` (`EXEMPT`) and
+  `repoGate.test.ts` (`EXEMPT_FOLDERS` of the gate). A folder under another name
+  or inside a struct goes there, with a reason that names what checks it, or why
+  it is not a folder used on disk. "Trusted" or "internal" is not a reason.
+- A command that starts something the page owns (a session, a watcher, a run)
+  takes a `Page` as its first argument and compares it under the lock where it
+  adds it: a reload may have replaced the page meanwhile.
+- A remote taken from the page is a name `git remote` lists, never an address.
+- Nothing registers a folder without a native answer: no command that takes a
+  path to open, no seeding from `localStorage`. No git process runs in a folder
+  before it is admitted.
+- `gitExec` runs only what `src-tauri/src/git/exec_allowed.json` lists, for both
+  backends. A new call is added there and to the parity test.
+- Tests and the parity probe never read or write the user's
+  `opened-repos.json`. A Rust test uses `Registry::new` or
+  `RepoDir::opened_for_test`; the harness opens its folders with
+  `GITWAND_DEV_OPEN_REPOS`.
 
 ### Never log secrets
 
@@ -129,6 +170,16 @@ App settings exist in two places that must always stay aligned:
 
 When adding a new settings field, add it to **both** files in the same commit.
 
+### Typed text and failed saves
+
+- A text field whose content is lost on quit registers with `useTypedDraft`
+  (`utils/unsavedWork.ts`; `countDrafts` for a store). It counts when it holds
+  words that differ from what the field started with (`isTyped`).
+- Not counted: text the AI wrote and nobody edited, text kept on disk, searches,
+  names, paths, account forms.
+- A file whose write failed is never staged: `git add` would clear its conflict
+  with the markers still in it. Save and stage through `utils/stageSaved.ts`.
+
 ### Sanitize user-generated HTML
 
 Any content derived from user input (PR descriptions, markdown rendered to HTML,
@@ -139,19 +190,66 @@ commit messages displayed as HTML, etc.) must be sanitized with `useSafeHtml.ts`
 
 ## Diff Parsing — Critical Gotcha
 
-When classifying lines in a git diff, detect context lines by checking for a
-leading space character.
+Classify hunk lines only inside a hunk body **bounded by the counts of its
+`@@ -a,b +c,d @@` header**, and classify them by their first character only.
 
 ```typescript
-// WRONG — empty strings pass this test and become phantom context lines
+// WRONG — unbounded: the empty strings that split("\n") leaves between
+// sections and after the last line pass this test and become phantom
+// context lines (then `git apply` rejects the rebuilt patch)
 if (!line.startsWith('\\')) { /* context line */ }
 
-// CORRECT
-if (line.startsWith(' ')) { /* context line */ }
+// WRONG — header filter applied inside a hunk: a removed `-- comment`
+// is the diff line `--- comment`, an added `++x` is `+++x`; both get dropped
+if (line.startsWith('---') || line.startsWith('+++')) continue;
+
+// CORRECT — use the shared hunk-body helpers
+const kind = classifyHunkLine(body, line); // "add" | "delete" | "context" | null
 ```
 
-This applies to both the TypeScript (`packages/core`) and Rust
-(`apps/desktop/src-tauri`) diff parsers. Both implementations must stay in sync.
+The rule, with strict per-side counts from the header:
+
+- `+` → add, while new-side lines remain; `-` → delete, while old-side lines
+  remain (whatever follows: `--- x` is content, not a header).
+- `' '` → context, while lines remain on **both** sides.
+- `""` → context under the same condition (both sides): that is how git
+  prints a blank context line with `diff.suppressBlankEmpty=true` (and how
+  some forges serve it).
+- anything else (`\ No newline at end of file`) is not a hunk line.
+
+A diff line's `content` never holds the line ending. `cr` (the line ended with
+`\r\n`) and `noNewline` (`\ No newline at end of file` follows it) carry it, on
+both backends, and `utils/patchBuilder.ts` writes them back: `git apply` compares
+lines exactly, so a patch rebuilt without them is refused.
+
+A line whose side is used up is not a hunk line: a header that undercounts
+its body ends the hunk there, so a following `--- a/x` is read as a header
+(fail closed). Outside a body — before the first `@@`, after `diff --git`,
+or once the counts are exhausted — `---`/`+++` are file headers and `""` is
+ignored. The bound is what makes treating `""` as context safe; never accept
+`""` in an unbounded parser. A combined `@@@` hunk (`diff --cc`) has
+per-parent counts, is classified by first character only and stays open
+until the next `diff ` line.
+
+Shared implementations, which must stay in sync — do not write another parser:
+
+- **TypeScript**, `packages/core/src/hunk-body.ts` (`classifyHunkLine`,
+  `hunkBodyFromHeader`, `parseHunkHeader`, `noHunkBody`, and
+  `diffFileLineName` for the name on a `--- a/` / `+++ b/` line). Callers:
+  - core: `history/parse.ts` (`isPureMove`);
+  - CLI: `packages/cli/src/commands/scan.ts` (`extractStagedAddedLines`,
+    names through `diffFileLineName`);
+  - desktop frontend: `utils/unifiedDiff.ts` (`parseFileDiff` /
+    `parseUnifiedDiff`, used by PR and commit review and `PullRequestPanel.vue`),
+    `composables/useAbsorb.ts`, `composables/usePrSummary.ts`;
+  - `apps/desktop/dev-server.mjs`: `devParseDiffHunks` for `/api/git-diff`,
+    `/api/git-file-diff`, `/api/git-show`, and `/api/scan-secrets` directly
+    (core loaded once by `loadDevCore`, from `packages/core/dist`).
+- **Rust**, `HunkBody` / `parse_hunk_header` / `parse_diff_hunks` in
+  `apps/desktop/src-tauri/src/git/parse.rs`. Callers: `git_diff`, `git_show`
+  (`parse_multi_file_diff`) and `git_file_diff` in `commands/read.rs`;
+  `extract_staged_added_lines` in `commands/secrets.rs`;
+  `gl_diff_stats_from_files` in `commands/gitlab.rs`.
 
 ---
 
@@ -192,13 +290,43 @@ A command the frontend invokes must also have an entry in
 `apps/desktop/src/utils/commandRegistry.ts`, naming either its dev-server route
 or the reason it cannot have one. `commandRegistry.test.ts` fails otherwise.
 
+The page may call only what `src-tauri/permissions/domains/*.toml` lists: Tauri refuses
+any other command. Those files are generated from `map/domains.mjs`; after adding,
+removing or re-filing a command, run, from `apps/desktop`:
+`node --experimental-strip-types scripts/ipc-permissions.mjs`. A plugin command the page
+calls is named one by one in `capabilities/default.json`.
+
 This is not bookkeeping: `pnpm dev:web` runs `dev-server.mjs`, not the Rust
 backend, so a command with no route means manual QA silently tests something
 other than what ships. A broken `glab` flag survived in `gl_merge_mr` for
 exactly that reason.
 
+A command that writes a commit or a tag takes `identity: Option<CommitIdentity>`
+and passes it to git through `identity_args`; its wrapper sends
+`commitIdentityFor(cwd)`, and its registry entry says `identity: true`. Git
+forgets it when an operation stops, so continuing one sends it again. Never
+write a commit through `git_exec`. That argument is also how GitWand tells its own
+commits from an agent's (`own_writes.rs`): a commit written without it is reported
+as one that got past the guardrails.
+
 Invoke with a string literal — `tauriInvoke("git_status", …)`. A name built at
 runtime is invisible to the registry, and the guard refuses it.
+
+A new source file under `apps/desktop/src` or a new Tauri command is added to
+its domain in `apps/desktop/map/domains.mjs` (a new `.vue` file also gets its
+`FATES` entry there); `appMap.test.ts` fails when the declaration no longer
+covers the tree. A feature PR does not regenerate `docs/v4/app-map.md`: the
+maintainer does, at release or in a dedicated commit (declaration committed
+first, then `pnpm app-map` from `apps/desktop`, then `docs/v4/` committed), so
+the snapshot header carries a clean commit id. A feature that fits no domain is
+raised as a decision with the maintainer, not added to `shared`.
+
+`limits.test.ts` keeps files from growing back: a new one stays under 1,500 lines, a
+longer one under its ceiling in `apps/desktop/map/limits.json`, and no file starts
+importing from another domain (importing `shared` is free). New code goes in a file of
+its own: a command's wrapper in the `utils/backend-*.ts` of its domain, re-exported by
+`backend.ts`; a route's work in a `dev-*.mjs` module. The list only shrinks; raising a
+ceiling is a decision to state in the commit.
 
 ---
 
@@ -237,6 +365,36 @@ is a regression risk.
 GitWand supports 5 languages. Every user-visible string must have a key in all
 locale files.
 
+One exception: a native question or message the backend shows so that the webview
+cannot draw or answer it keeps its 5 translations in Rust: the AI endpoint
+(`commands/ai_http.rs`), the folders and the titles of their pickers
+(`commands/repo_registry.rs`), adding an MCP server (`commands/mcp_catalog.rs`),
+quitting, an update and an update that failed (`commands/quit_guard.rs`).
+A new question goes through `ask_native` in `commands/native_prompt.rs` (`reply`
+when a refusal must be told from a failure to ask), never through the dialog
+plugin: Enter and Escape must decline. The frontend passes the locale code,
+counts and flags, never a sentence. Keep the translations in step
+with the locale files when a language is added. Other backend error strings
+(the `Err` of a Rust command, shown as the error detail) stay in English, as
+they always have; this exception is only for text the backend shows itself.
+
+A second exception: the explanation of a conflict hunk (`explanationRef` from
+`@gitwand/core`) is translated in `locales/explain/<code>.ts`, one dictionary per
+non-English language typed `Record<ExplanationKey, string>` — English is core's own
+`explanation`. `utils/hunkExplanation.ts` loads them with a dynamic `import()`,
+one per language, so they stay out of the main bundle; never import them
+statically from code in the main chunk. A key core adds does not compile until
+each dictionary has it.
+
+A third exception: the strings of the workspace preview (GitWand 4) live in
+`locales/workspace/<code>.ts`, flat keys read through `tw(key, …args)` from
+`utils/workspaceStrings.ts`, which loads the UI language's dictionary on demand
+(English is `locales/workspace/en.ts`). They are not in the main locale files
+because `locales/en.ts` is in the main chunk. Never import
+`utils/workspaceStrings.ts` or those dictionaries statically from code in the
+main chunk. Each non-English dictionary is typed `Record<WorkspaceKey, string>`:
+a key missing from a language does not compile.
+
 | Code  | Language        |
 |-------|-----------------|
 | `en`  | English (default) |
@@ -252,11 +410,11 @@ user-facing text directly in components.
 
 ## Roadmap
 
-`roadmap.md` at the repo root is the canonical product roadmap.
+`ROADMAP.md` at the repo root is the canonical product roadmap.
 
 ### Before starting any non-trivial feature
 
-Read `roadmap.md` first. Locate the relevant section (Shipped, In Progress, or
+Read `ROADMAP.md` first. Locate the relevant section (Shipped, In Progress, or
 Planned) to understand the intended scope, the already-decided design choices,
 and what has already been done. Do not re-design something that is already
 specified there.

@@ -17,7 +17,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,9 +34,34 @@ const DEFAULT_PROBE_PATH = join(
   "parity-probe",
 );
 
+/**
+ * What both backends treat as opened by the user, unless a suite sets
+ * `GITWAND_DEV_OPEN_REPOS` itself (`""`: nothing): the temporary folder, where
+ * every fixture lives.
+ */
+export const OPENED_FOR_TESTS = Object.freeze({
+  GITWAND_DEV_OPEN_REPOS: realpathSync.native(tmpdir()),
+  // Never the user's own guardrails, nor git wrappers beside them.
+  GITWAND_DEV_GUARDRAILS: join(realpathSync.native(tmpdir()), "gitwand-dev-guardrails", "guardrails.json"),
+});
+
 /** Résout le chemin effectif du binaire probe (env override > default). */
 export function probePath() {
   return process.env.PARITY_PROBE || DEFAULT_PROBE_PATH;
+}
+
+/**
+ * A minimal environment for a child of a parity test: what the probe, the
+ * dev-server, git and curl need to run, plus `extra`. Nothing else from the
+ * runner's environment, so no token or API key reaches the child (AGENTS.md)
+ * and no proxy variable changes a request. Pass it with `inherit: false`.
+ */
+export function isolatedEnv(extra = {}) {
+  const env = {};
+  for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR", "LANG"]) {
+    if (process.env[k] !== undefined) env[k] = process.env[k];
+  }
+  return { ...env, ...extra };
 }
 
 /**
@@ -44,9 +70,11 @@ export function probePath() {
  *
  * `value` est le JSON décodé (ou undefined si erreur), `error` est la chaîne
  * d'erreur telle qu'émise par le probe (champ `error` du JSON, ou stderr en
- * cas d'échec d'invocation du binaire).
+ * cas d'échec d'invocation du binaire). `env` s'ajoute à l'environnement
+ * hérité (ex. `GITWAND_COMBINED_BUDGET_BYTES`, hook de test) ; avec
+ * `{ inherit: false }`, il le remplace (voir `isolatedEnv`).
  */
-export function runProbe(command, args) {
+export function runProbe(command, args, env, { inherit = true } = {}) {
   const bin = probePath();
   if (!existsSync(bin)) {
     throw new Error(
@@ -58,8 +86,12 @@ export function runProbe(command, args) {
 
   const result = spawnSync(bin, [command], {
     input: JSON.stringify(args || {}),
+    env: { ...(inherit ? process.env : {}), ...OPENED_FOR_TESTS, ...env },
     encoding: "utf-8",
     timeout: 10_000,
+    // A combined diff over thousands of files answers several MB of JSON
+    // (spawnSync's default cap is 1 MB).
+    maxBuffer: 64 * 1024 * 1024,
   });
 
   if (result.error) {

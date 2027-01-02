@@ -93,12 +93,24 @@ export function normalize(command, value) {
       // ahead/behind/isRemote) est le cœur de ce qu'on valide.
       return blankVolatile(camel, ["lastCommit", "lastCommitDate"]);
 
+    case "worktree-resolve-base":
+      // `fetchedAt` is the clock at fetch time: never equal across two runs.
+      return blankVolatile(camel, ["fetchedAt"]);
+
     case "scan-secrets":
       // Les deux moteurs (Rust `regex` crate / TS `RegExp`) itèrent fichiers → lignes →
       // patterns dans le même ordre déclaré, donc l'ordre des findings devrait déjà
       // coïncider. On trie quand même explicitement par (file, line, patternId) — c'est le
       // *set* de findings qui fait foi, pas un ordre d'itération accidentel.
       return sortFindings(camel);
+
+    case "get-conflicted-files":
+      // Rust returns the list; the route wraps it as `{ cwd, files }`. Sorted:
+      // the set of paths is what counts. Anything else (an error object) is
+      // passed through as is, so the parity diff shows it.
+      if (Array.isArray(camel)) return [...camel].sort();
+      if (Array.isArray(camel?.files)) return [...camel.files].sort();
+      return camel;
 
     default:
       return camel;

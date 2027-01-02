@@ -16,22 +16,25 @@ import {
   previewMerge,
   previewRebase,
   previewCherryPick,
+  previewRestack,
   readGitwandrc,
 } from "../utils/backend.js";
 // Types only: erased at build. `parseGitwandrc` is a *value*, so it is
-// imported dynamically inside `buildPreviewOptions` instead. This composable
+// imported dynamically (`previewOptions` in `utils/previewFiles.ts`) instead. This composable
 // sits on an eager path (AppHeader -> BranchSelector -> useMergePreview,
 // always mounted), which is the same reason `engine()` is lazy above: a static
 // value import from `@gitwand/core` here puts part of the package back into
 // the boot chunk, and the main bundle has single-digit KB of budget headroom.
-import type { GitWandOptions, MergeContext } from "@gitwand/core";
+import type { ExplanationRef } from "@gitwand/core";
 // `resolve` is loaded lazily via `engine()` — this composable sits on an
 // eager path (AppHeader → BranchSelector → useMergePreview, always mounted),
 // so a static import here would put the ~244 KB raw / ~73 KB gzip resolution
 // engine back in the boot chunk even after useGitWand.ts stopped doing so.
 // See ../utils/coreEngine.ts.
 import { engine } from "../utils/coreEngine.js";
+import { classifyPreviewFile, previewOptions } from "../utils/previewFiles.js";
 import { useResolutionSelection } from "./useResolutionSelection";
+import type { LocaleKey } from "../locales";
 
 // ─── Opérations prédictibles (v2.20.0) ───────────────────
 //
@@ -73,8 +76,9 @@ export interface PreviewHunk {
   confidenceLabel: string;
   /**
    * `resolutionReason` du moteur : pourquoi ce hunk est auto-résolvable, ou
-   * pourquoi il ne l'est pas. C'est le texte du tooltip, et la seule réponse
-   * honnête à « pourquoi celui-là est-il manuel ? ».
+   * pourquoi il ne l'est pas. Le tooltip le donne après l'explication (en
+   * anglais : texte d'audit), et c'est la seule réponse honnête à « pourquoi
+   * celui-là est-il manuel ? ».
    *
    * Volontairement PAS `resolvedLines` : il n'y a pas de case à cocher dans
    * l'aperçu (les index de hunks d'une simulation ne correspondent pas à ceux
@@ -82,6 +86,15 @@ export interface PreviewHunk {
    * garde le résumé petit sur un gros merge.
    */
   reason: string;
+  /**
+   * The hunk's explanation, English, and its translatable form: the panel
+   * shows `hunkExplanation()` of them at render time, so it follows the UI
+   * language (`reason` above is core's English audit text).
+   */
+  explanation: string;
+  explanationRef?: ExplanationRef;
+  /** A message of the app itself (not core's), shown with `t()` at render instead. */
+  messageKey?: LocaleKey;
 }
 
 export interface PreviewFileResult {
@@ -121,48 +134,46 @@ export function useMergePreview(cwd: () => string) {
   const error = ref<string | null>(null);
   const summary = ref<MergePreviewSummary | null>(null);
 
+  /** The `.gitwandrc` of the previewed repository; absent or unreadable: engine defaults, same as the real path. */
+  async function buildPreviewOptions(operation: PreviewOperation) {
+    return previewOptions(await readGitwandrc(cwd()).catch(() => ""), operation);
+  }
+
   /**
-   * Options handed to the engine for a preview.
-   *
-   * Mirrors what `useGitWand.loadRealFiles` builds for a real resolution, so
-   * the prediction is made under the same rules the apply will use, with two
-   * deliberate differences:
-   *
-   *  - **no `llmFallback`.** A preview is a read-only glance at a merge that
-   *    has not happened; it must never cost money or seconds. This is the one
-   *    remaining, documented source of under-estimation.
-   *  - **`mergeContext` comes from the operation being previewed**, not from
-   *    `.git` state, because nothing is in progress yet. That is exactly the
-   *    context the engine wants (accuracy lot C): the marker convention makes
-   *    "ours" the target side for merge, rebase and cherry-pick alike.
+   * Turns the raw per-file rows of a simulated operation into the summary the
+   * panel renders. Shared by `computePreview` (merge / rebase / cherry-pick)
+   * and `computeRestackPreview`, so the two can never drift apart.
    */
-  async function buildPreviewOptions(
+  async function summarize(
+    rawFiles: Awaited<ReturnType<typeof previewMerge>>,
     operation: PreviewOperation,
-  ): Promise<GitWandOptions> {
-    let options: GitWandOptions = {};
-    try {
-      const rcRaw = await readGitwandrc(cwd());
-      if (rcRaw.trim()) {
-        const { parseGitwandrc } = await import("@gitwand/core");
-        const cfg = parseGitwandrc(rcRaw);
-        if (cfg) {
-          options = {
-            policy: cfg.policy,
-            patternOverrides: cfg.patterns,
-            generatedFiles: cfg.generatedFiles,
-            resolveGeneratedFiles: cfg.resolveGeneratedFiles,
-          };
-        }
-      }
-    } catch {
-      // Absent or invalid .gitwandrc → engine defaults, same as the real path.
+    label: string,
+  ): Promise<void> {
+    const core = await engine();
+    const options = await buildPreviewOptions(operation);
+    const files: PreviewFileResult[] = [];
+
+    for (const raw of rawFiles) {
+      files.push(await classifyPreviewFile(core, raw, options));
     }
 
-    const mergeContext: MergeContext = {
-      operation: operation === "cherry-pick" ? "cherry-pick" : operation,
-      targetSide: "ours",
+    const conflictingFiles = files.filter(f => f.status !== "clean").length;
+    const autoResolvableFiles = files.filter(f => f.status === "auto-resolved").length;
+    const manualFiles = files.filter(f =>
+      f.status === "manual" || f.status === "add-delete" || f.status === "partial",
+    ).length;
+    const cleanFiles = files.filter(f => f.status === "clean").length;
+    const fullyAutoMergeable = conflictingFiles > 0 && manualFiles === 0;
+
+    summary.value = {
+      sourceBranch: label,
+      files,
+      conflictingFiles,
+      autoResolvableFiles,
+      manualFiles,
+      cleanFiles,
+      fullyAutoMergeable,
     };
-    return { ...options, mergeContext };
   }
 
   async function computePreview(
@@ -180,121 +191,31 @@ export function useMergePreview(cwd: () => string) {
           : operation === "cherry-pick"
             ? await previewCherryPick(cwd(), ref_)
             : await previewMerge(cwd(), ref_);
+      await summarize(rawFiles, operation, ref_);
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : String(e);
+    } finally {
+      loading.value = false;
+    }
+  }
 
-      const core = await engine();
-      const options = await buildPreviewOptions(operation);
-      const files: PreviewFileResult[] = [];
+  /**
+   * v3.14 — preview of restacking one layer: `git rebase --onto <onto>
+   * <upstream> <branch>`. Summarized as a rebase; `label` names it in the panel.
+   */
+  async function computeRestackPreview(spec: {
+    onto: string;
+    upstream: string;
+    branch: string;
+    label: string;
+  }): Promise<void> {
+    loading.value = true;
+    error.value = null;
+    summary.value = null;
 
-      for (const raw of rawFiles) {
-        if (!raw.has_conflicts && !raw.is_add_delete) {
-          // Fichier modifié d'un seul côté → pas de conflit
-          files.push({
-            filePath: raw.file_path,
-            status: "clean",
-            totalConflicts: 0,
-            autoResolved: 0,
-            conflictTypes: [],
-            hunks: [],
-          });
-          continue;
-        }
-
-        if (raw.is_add_delete) {
-          files.push({
-            filePath: raw.file_path,
-            status: "add-delete",
-            totalConflicts: 1,
-            autoResolved: 0,
-            conflictTypes: ["add_delete"],
-            hunks: [],
-          });
-          continue;
-        }
-
-        // Conflit textuel → lancer le résolveur
-        if (raw.conflict_content) {
-          // `resolveAsync`, not `resolve`: the real apply runs the structural
-          // (tree-sitter) pass, and predicting with a weaker engine than the
-          // one that will execute is what made the preview a lower bound.
-          const result = await core.resolveAsync(raw.conflict_content, raw.file_path, options);
-          const types = [...new Set(result.hunks.map(h => h.type))];
-
-          let status: PreviewFileStatus;
-          if (result.stats.remaining === 0) {
-            status = "auto-resolved";
-          } else if (result.stats.autoResolved > 0) {
-            status = "partial";
-          } else {
-            status = "manual";
-          }
-
-          // Aperçu hunk-par-hunk : on réutilise la sortie resolve() déjà
-          // calculée (pas de second passage) pour alimenter le panel.
-          // `resolutions` porte le flag `autoResolved` par hunk ; on retombe
-          // sur `hunks` si la liste est vide.
-          const hunks: PreviewHunk[] = result.resolutions.length > 0
-            ? result.resolutions.map(r => ({
-                startLine: r.hunk.startLine,
-                type: r.hunk.type,
-                autoResolved: r.autoResolved,
-                confidenceScore: r.hunk.confidence.score,
-                confidenceLabel: r.hunk.confidence.label,
-                reason: r.resolutionReason,
-              }))
-            : result.hunks.map(h => ({
-                startLine: h.startLine,
-                type: h.type,
-                autoResolved: false,
-                confidenceScore: h.confidence.score,
-                confidenceLabel: h.confidence.label,
-                reason: h.explanation,
-              }));
-
-          files.push({
-            filePath: raw.file_path,
-            status,
-            totalConflicts: result.stats.totalConflicts,
-            autoResolved: result.stats.autoResolved,
-            conflictTypes: types,
-            hunks,
-          });
-        } else {
-          // Pas de contenu → conflit indéterminé
-          files.push({
-            filePath: raw.file_path,
-            status: "manual",
-            totalConflicts: 1,
-            autoResolved: 0,
-            conflictTypes: ["complex"],
-            hunks: [{
-            startLine: 0,
-            type: "complex",
-            autoResolved: false,
-            confidenceScore: 0,
-            confidenceLabel: "low",
-            reason: "No content to analyse: the conflict could not be simulated.",
-          }],
-          });
-        }
-      }
-
-      const conflictingFiles = files.filter(f => f.status !== "clean").length;
-      const autoResolvableFiles = files.filter(f => f.status === "auto-resolved").length;
-      const manualFiles = files.filter(f =>
-        f.status === "manual" || f.status === "add-delete" || f.status === "partial",
-      ).length;
-      const cleanFiles = files.filter(f => f.status === "clean").length;
-      const fullyAutoMergeable = conflictingFiles > 0 && manualFiles === 0;
-
-      summary.value = {
-        sourceBranch: ref_,
-        files,
-        conflictingFiles,
-        autoResolvableFiles,
-        manualFiles,
-        cleanFiles,
-        fullyAutoMergeable,
-      };
+    try {
+      const rawFiles = await previewRestack(cwd(), spec.onto, spec.upstream, spec.branch);
+      await summarize(rawFiles, "rebase", spec.label);
     } catch (e) {
       error.value = e instanceof Error ? e.message : String(e);
     } finally {
@@ -386,6 +307,7 @@ export function useMergePreview(cwd: () => string) {
     conflictingFiles,
     riskLevel,
     computePreview,
+    computeRestackPreview,
     reset,
     threshold,
     estimatedAutoResolutions,

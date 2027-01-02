@@ -5,6 +5,8 @@
  * et la résolution automatique de conflits Git.
  */
 
+import type { ExplanationRef } from "./explanation-keys.js";
+
 /** Les trois versions d'un fichier en conflit */
 export interface MergeInput {
   /** Contenu de la version ancêtre commune (base) */
@@ -355,6 +357,11 @@ export interface ClassifyInput {
   theirsLines: string[];
   startLine: number;
   endLine: number;
+  /**
+   * The conflict has a base section and it is empty (both sides only added).
+   * Absent when `baseLines` is empty because there was no base section at all.
+   */
+  emptyBase?: true;
 }
 
 /** Résultat complet de la classification d'un hunk */
@@ -362,6 +369,8 @@ export interface ClassifyResult {
   type: ConflictType;
   confidence: ConfidenceScore;
   explanation: string;
+  /** `explanation` as a translatable key (see `explanation-keys.ts`). */
+  explanationRef?: ExplanationRef;
   trace: DecisionTrace;
 }
 
@@ -383,6 +392,8 @@ export interface PatternPlugin {
   detect(h: ClassifyInput): boolean;
   confidence(h: ClassifyInput): ConfidenceScore;
   explanation(h: ClassifyInput): string;
+  /** `explanation` as a translatable key (see `explanation-keys.ts`). Every built-in pattern has one. */
+  explanationRef?(h: ClassifyInput): ExplanationRef;
   passReason(h: ClassifyInput): string;
   failReason(h: ClassifyInput): string;
 }
@@ -403,6 +414,12 @@ export interface ConflictHunk {
   confidence: ConfidenceScore;
   /** Explication lisible de la résolution (pour l'audit) */
   explanation: string;
+  /**
+   * `explanation` as a translatable key and parameters, for an app that shows
+   * it in the user's language. Whoever replaces `explanation` replaces this
+   * too (or drops it): a stale key would show another text.
+   */
+  explanationRef?: ExplanationRef;
   /** Trace de la décision de classification (Phase 7.1) */
   trace: DecisionTrace;
   /**
@@ -411,6 +428,12 @@ export interface ConflictHunk {
    * Quand true, `baseAvailability` est fixé à 100 (même traitement que diff3).
    */
   zdiff3?: boolean;
+  /**
+   * #301 — Le résolveur de format qui a produit la résolution de ce hunk
+   * (`json`, `lockfile-npm`…), absent quand aucun n'est intervenu. Gardé ici
+   * plutôt que seulement dans le texte de l'explication, pour les rapports.
+   */
+  formatResolver?: string;
 }
 
 /** Résultat de la résolution d'un seul hunk */
@@ -513,7 +536,13 @@ export interface MergeStats {
   autoResolved: number;
   /** Nombre de conflits restants (nécessitent intervention) */
   remaining: number;
-  /** Répartition par type */
+  /**
+   * Répartition par type compté (`statsTypeOf`, `stats/tiers.ts`) : le type
+   * du hunk, sauf un `llm_proposed` qu'un résolveur de format a fusionné (le
+   * LLM ne l'a pas vu), compté `format_semantic` tant que la fusion tient
+   * alors que `hunks[].type` reste `llm_proposed` (pour qu'une fusion retirée
+   * reparte au LLM). Le hunk nomme alors son résolveur (`formatResolver`).
+   */
   byType: Record<ConflictType, number>;
 }
 

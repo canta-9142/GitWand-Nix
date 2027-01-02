@@ -48,7 +48,7 @@ function makeDeps(over: Partial<ApplyDeps> = {}): ApplyDeps & { calls: string[] 
     conflictedPaths: vi.fn(() => [] as string[]),
     openConflicts: vi.fn(async () => { calls.push("open"); }),
     resolveAll: vi.fn(async () => { calls.push("resolveAll"); }),
-    saveAll: vi.fn(async () => { calls.push("saveAll"); }),
+    saveAll: vi.fn(async () => { calls.push("saveAll"); return []; }),
     stage: vi.fn(async () => { calls.push("stage"); }),
     files: vi.fn(() => [] as ReturnType<typeof file>[]),
     finalize: vi.fn(async () => { calls.push("finalize"); }),
@@ -101,6 +101,15 @@ describe("useApplyFromPreview — pre-flight", () => {
     expect(out.operationError).toMatch(/in progress/i);
     expect(deps.snapshot, "no snapshot for a refusal").not.toHaveBeenCalled();
     expect(deps.runMerge).not.toHaveBeenCalled();
+  });
+
+  it("does not refuse during a bisect: git decides, as before bisects were reported", async () => {
+    const deps = makeDeps({ repoState: vi.fn(async () => ({ state: "bisect" })) });
+    const { apply } = useApplyFromPreview(deps);
+
+    await apply("merge", "topic", 3);
+
+    expect(deps.runMerge).toHaveBeenCalled();
   });
 });
 
@@ -303,5 +312,45 @@ describe("useApplyFromPreview — rebase replays step by step", () => {
     expect(out.stoppedReason).toBe("residual");
     expect(out.residualFiles).toEqual(["a.ts"]);
     expect(deps.finalize, "never advance past a conflict we did not solve").not.toHaveBeenCalled();
+  });
+});
+
+describe("useApplyFromPreview — merge-back options (v3.13)", () => {
+  it("runs the caller's merge runner instead of the default one", async () => {
+    const deps = makeDeps();
+    const own = vi.fn(async () => {});
+    const { apply } = useApplyFromPreview(deps);
+    const out = await apply("merge", "task/a", 0, { runMerge: own });
+    expect(out.stoppedReason).toBe("clean");
+    expect(own).toHaveBeenCalledWith("task/a");
+    expect(deps.runMerge).not.toHaveBeenCalled();
+  });
+
+  it("a squash resolves and stages but never runs --continue", async () => {
+    let conflicted = ["a.ts"];
+    const deps = makeDeps({
+      conflictedPaths: vi.fn(() => conflicted),
+      files: vi.fn(() => [file("a.ts", 0, 1)]),
+      resolveAll: vi.fn(async () => { conflicted = []; }),
+    });
+    const { apply } = useApplyFromPreview(deps);
+    const out = await apply("merge", "task/a", 1, { runMerge: async () => {}, skipFinalize: true });
+    expect(out.stoppedReason).toBe("clean");
+    expect(out.finalized).toBe(true);
+    expect(deps.stage).toHaveBeenCalledWith(["a.ts"]);
+    expect(deps.finalize).not.toHaveBeenCalled();
+  });
+});
+
+describe("useApplyFromPreview — custom rebase runner", () => {
+  it("a rebase with opts.runRebase never calls deps.runRebaseOnto", async () => {
+    const deps = makeDeps();
+    const { apply } = useApplyFromPreview(deps);
+    const runRebase = vi.fn(async () => ({ conflict: false }));
+
+    await apply("rebase", "step-1", 0, { runRebase });
+
+    expect(runRebase).toHaveBeenCalledWith("step-1");
+    expect(deps.runRebaseOnto).not.toHaveBeenCalled();
   });
 });

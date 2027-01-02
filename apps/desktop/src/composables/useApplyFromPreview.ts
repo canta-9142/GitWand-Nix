@@ -34,10 +34,11 @@
 import { ref } from "vue";
 import type { PreviewOperation } from "./useMergePreview";
 import type { ApplyPredicate } from "./useGitWand";
+import { isSettled, needsChoiceText, type ConflictState } from "../utils/conflictSettled";
+import { saveFailedText, writtenOf, type SaveFailure } from "../utils/stageSaved";
 
 /** The minimum this module needs from a conflict file. */
-interface ApplyFile {
-  path: string;
+interface ApplyFile extends ConflictState {
   content: string;
   result: {
     resolutions: Array<{ autoResolved: boolean; resolvedLines: string[] | null }>;
@@ -58,7 +59,8 @@ export interface ApplyDeps {
   conflictedPaths: () => string[];
   openConflicts: (cwd: string) => Promise<void>;
   resolveAll: (opts: { shouldApply?: (path: string) => ApplyPredicate | undefined }) => Promise<void>;
-  saveAll: () => Promise<void>;
+  /** Writes every file; returns those it could not write. */
+  saveAll: () => Promise<SaveFailure[]>;
   stage: (paths: string[]) => Promise<void>;
   files: () => ApplyFile[];
   /** `merge --continue` / `cherry-pick --continue` / `rebase --continue`. */
@@ -128,6 +130,18 @@ export function assertOperationSucceeded(
   }
 }
 
+/**
+ * v3.13 merge-back: how a merge is run when it is not the plain one.
+ * `runMerge` replaces `deps.runMerge` (`--no-ff --no-edit`, or `--squash`);
+ * `skipFinalize` is for a squash, which leaves no operation to `--continue`.
+ */
+export interface ApplyOptions {
+  runMerge?: (ref: string) => Promise<void>;
+  skipFinalize?: boolean;
+  /** v3.14 restack: replaces `deps.runRebaseOnto` (`rebase --onto <onto> <upstream> <branch>`). */
+  runRebase?: (ref: string) => Promise<{ conflict: boolean }>;
+}
+
 /** Bounded so a pathological rebase reports instead of spinning forever. */
 const MAX_REBASE_STEPS = 100;
 
@@ -135,27 +149,25 @@ export function useApplyFromPreview(deps: ApplyDeps) {
   const running = ref(false);
   const outcome = ref<ApplyOutcome | null>(null);
 
-  /** Hunks still conflicted, across every conflicted file. */
+  /** The files not settled, and their hunks still in conflict. */
   function residualOf(paths: string[]): { files: string[]; hunks: number } {
     const files: string[] = [];
     let hunks = 0;
     for (const f of deps.files()) {
       if (!paths.includes(f.path)) continue;
-      const remaining = f.result.stats.remaining ?? f.result.stats.totalConflicts;
-      if (remaining > 0) {
-        files.push(f.path);
-        hunks += remaining;
-      }
+      if (isSettled(f)) continue;
+      files.push(f.path);
+      hunks += f.result.stats.totalConflicts;
     }
     return { files, hunks };
   }
 
-  /** Files whose conflicts are all gone, ready to stage. */
+  /** Files settled by a decision, ready to stage. */
   function fullyResolved(paths: string[]): string[] {
     return deps
       .files()
       .filter((f) => paths.includes(f.path))
-      .filter((f) => (f.result.stats.remaining ?? f.result.stats.totalConflicts) === 0)
+      .filter(isSettled)
       .map((f) => f.path);
   }
 
@@ -191,6 +203,7 @@ export function useApplyFromPreview(deps: ApplyDeps) {
     operation: PreviewOperation,
     ref_: string,
     estimatedHunks: number,
+    opts: ApplyOptions = {},
   ): Promise<ApplyOutcome> {
     const cwd = deps.cwd();
     const base: ApplyOutcome = {
@@ -221,7 +234,9 @@ export function useApplyFromPreview(deps: ApplyDeps) {
     // 0. Pre-flight. Refuse before the snapshot, so a refusal changes nothing.
     try {
       const st = await deps.repoState();
-      if (st.state && st.state !== "clean") {
+      // A bisect blocks nothing (the user's call, 2026-11-26): git decides,
+      // as it did before `git_repo_state` reported bisects.
+      if (st.state && st.state !== "clean" && st.state !== "bisect") {
         return finish({
           ...base,
           stoppedReason: "op-failed",
@@ -240,9 +255,9 @@ export function useApplyFromPreview(deps: ApplyDeps) {
 
     // 2. Run the real operation.
     try {
-      if (operation === "merge") await deps.runMerge(ref_);
+      if (operation === "merge") await (opts.runMerge ?? deps.runMerge)(ref_);
       else if (operation === "cherry-pick") await deps.runCherryPick(ref_);
-      else await deps.runRebaseOnto(ref_);
+      else await (opts.runRebase ?? deps.runRebaseOnto)(ref_);
     } catch (e) {
       return finish({ ...base, stoppedReason: "op-failed", operationError: msg(e) });
     }
@@ -259,14 +274,19 @@ export function useApplyFromPreview(deps: ApplyDeps) {
     for (let pass = 0; pass < maxPasses; pass++) {
       const conflicted = deps.conflictedPaths();
       if (conflicted.length === 0) break;
+      let failed: SaveFailure[];
+      let unwritten = 0;
 
       try {
         await deps.openConflicts(cwd);
         // Count before resolving: afterwards these hunks no longer exist.
-        const pending = pendingIn(conflicted);
+        const pending = new Map(conflicted.map((p) => [p, pendingIn([p])]));
         await deps.resolveAll({ shouldApply: deps.applyPredicateFor });
-        applied += pending;
-        await deps.saveAll();
+        failed = await deps.saveAll();
+        for (const [p, n] of pending) {
+          if (failed.some((f) => f.path === p)) unwritten += n;
+          else applied += n;
+        }
       } catch (e) {
         // The operation stays in progress on purpose. Aborting here would
         // discard whatever the user had already resolved by hand.
@@ -282,7 +302,8 @@ export function useApplyFromPreview(deps: ApplyDeps) {
         });
       }
 
-      const ready = fullyResolved(conflicted);
+      // Not a file whose write failed: `git add` would stage git's markers.
+      const ready = writtenOf(fullyResolved(conflicted), failed);
       if (ready.length > 0) {
         await deps.stage(ready);
         resolvedFiles.push(...ready.filter((p) => !resolvedFiles.includes(p)));
@@ -292,11 +313,26 @@ export function useApplyFromPreview(deps: ApplyDeps) {
       // `stage` swallows its errors, so the conflicted set is the only honest
       // signal that it worked.
       const stillConflicted = deps.conflictedPaths();
+      // Which files only the user can settle: no hunk count would say it.
+      const choice = needsChoiceText(deps.files().filter((f) => stillConflicted.includes(f.path)));
+      if (failed.length > 0) {
+        const residual = residualOf(stillConflicted);
+        return finish({
+          ...base,
+          stoppedReason: "resolve-failed",
+          operationError: [saveFailedText(failed), choice].filter(Boolean).join("\n"),
+          appliedHunks: applied,
+          filesResolved: resolvedFiles,
+          residualFiles: [...new Set([...residual.files, ...failed.map((f) => f.path)])],
+          residualHunks: residual.hunks + unwritten,
+        });
+      }
       if (stillConflicted.length > 0) {
         const residual = residualOf(stillConflicted);
         return finish({
           ...base,
           stoppedReason: "residual",
+          operationError: choice,
           appliedHunks: applied,
           filesResolved: resolvedFiles,
           residualFiles: residual.files.length > 0 ? residual.files : stillConflicted,
@@ -346,7 +382,7 @@ export function useApplyFromPreview(deps: ApplyDeps) {
     //    A merge or cherry-pick that never conflicted has nothing to continue.
     let finalized = false;
     if (applied > 0 || resolvedFiles.length > 0) {
-      if (operation !== "rebase") {
+      if (operation !== "rebase" && !opts.skipFinalize) {
         try {
           await deps.finalize(operation);
         } catch (e) {
